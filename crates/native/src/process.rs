@@ -3,7 +3,6 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A `Command` that won't flash a console window on Windows, and clears AppImage-injected
@@ -53,15 +52,85 @@ pub fn capture(program: &str, args: &[&str], timeout: Duration) -> Option<String
 /// Runs a helper and returns its standard output when it succeeds within `timeout`; otherwise
 /// the reason, in the helper's own words (its standard error) where it gave one.
 pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    output_result(program, run_with_output(program, args, timeout)?)
+}
+
+/// Output and exit status from a helper, including both streams on failure.
+#[derive(Debug)]
+pub(crate) struct RunOutput {
+    pub success: bool,
+    /// Read only by the macOS Gatekeeper verifier; other targets keep the field for the shared
+    /// command runner and its tests.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub code: Option<i32>,
+    pub status: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl RunOutput {
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn success(stdout: impl Into<String>) -> Self {
+        Self { success: true, code: Some(0), status: "exit status: 0".into(), stdout: stdout.into(), stderr: String::new() }
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn exit(code: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+        Self { success: false, code: Some(code), status: format!("exit status: {code}"), stdout: stdout.into(), stderr: stderr.into() }
+    }
+}
+
+/// Runs a helper and preserves its output streams and exit status when it fails.
+pub(crate) fn run_with_output(program: &str, args: &[&str], timeout: Duration) -> Result<RunOutput, String> {
     let mut cmd = command(program);
     cmd.args(args);
-    run_command(cmd, program, timeout)
+    run_command_with_output(cmd, program, timeout)
 }
 
 /// Runs a configured helper with bounded output and a timeout.
-pub fn run_command(mut cmd: Command, program: &str, timeout: Duration) -> Result<String, String> {
-    let mut child =
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("couldn't start {program} ({e})"))?;
+pub fn run_command(cmd: Command, program: &str, timeout: Duration) -> Result<String, String> {
+    output_result(program, run_command_with_output(cmd, program, timeout)?)
+}
+
+fn output_result(program: &str, output: RunOutput) -> Result<String, String> {
+    if output.success {
+        return Ok(output.stdout);
+    }
+    let reason = output.stderr.trim();
+    Err(if reason.is_empty() { format!("{program} failed ({})", output.status) } else { reason.to_string() })
+}
+
+pub(crate) fn run_command_with_output(cmd: Command, program: &str, timeout: Duration) -> Result<RunOutput, String> {
+    run_command_bounded(cmd, program, timeout).map_err(String::from)
+}
+
+/// Why a bounded helper gave no output to judge.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RunError {
+    /// It, or the capture of its output, ran past the deadline and was stopped.
+    TimedOut(String),
+    /// It couldn't be started.
+    Failed(String),
+}
+
+impl From<RunError> for String {
+    fn from(error: RunError) -> Self {
+        match error {
+            RunError::TimedOut(message) | RunError::Failed(message) => message,
+        }
+    }
+}
+
+/// [`run_command_with_output`], saying whether a failure was the deadline.
+pub(crate) fn run_command_bounded(mut cmd: Command, program: &str, timeout: Duration) -> Result<RunOutput, RunError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| RunError::Failed(format!("couldn't start {program} ({e})")))?;
     // Read both pipes while it runs, so a chatty helper can't block on a full one.
     let (stdout, stderr) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
     let start = Instant::now();
@@ -72,25 +141,25 @@ pub fn run_command(mut cmd: Command, program: &str, timeout: Duration) -> Result
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{program} didn't finish within {} seconds", timeout.as_secs()));
+                return Err(RunError::TimedOut(format!("{program} didn't finish within {} seconds", timeout.as_secs())));
             }
         }
     };
     // A descendant may retain a pipe after the direct child exits. Keep reader completion
     // under the same deadline; on timeout the readers detach, as in the child timeout path.
+    // Say which deadline expired: the child's own, or the readers' after the child exited.
     while !stdout.is_finished() || !stderr.is_finished() {
         if start.elapsed() >= timeout {
-            return Err(format!("{program} didn't finish within {} seconds", timeout.as_secs()));
+            return Err(RunError::TimedOut(format!(
+                "{program} exited, but its output was still being captured at the {} second deadline",
+                timeout.as_secs()
+            )));
         }
         std::thread::sleep(Duration::from_millis(15));
     }
     let text = |pipe: std::thread::JoinHandle<Vec<u8>>| String::from_utf8_lossy(&pipe.join().unwrap_or_default()).into_owned();
     let (out, err) = (text(stdout), text(stderr));
-    if status.success() {
-        return Ok(out);
-    }
-    let reason = err.trim();
-    Err(if reason.is_empty() { format!("{program} failed ({status})") } else { reason.to_string() })
+    Ok(RunOutput { success: status.success(), code: status.code(), status: status.to_string(), stdout: out, stderr: err })
 }
 
 /// Captures at most 8 MB of a child's pipe and drains the rest on its own thread.
@@ -163,137 +232,21 @@ pub fn is_flatpak_available() -> bool {
     }
 }
 
-static DISCORD_HANDLER_DETECTED: AtomicBool = AtomicBool::new(false);
-static DETECTION_STARTED: AtomicBool = AtomicBool::new(false);
-
-/// Starts asynchronous detection of a registered Discord URL scheme handler in the background.
-pub fn ensure_discord_detection_started() {
-    if !DETECTION_STARTED.swap(true, Ordering::Relaxed) {
-        let _ = std::thread::Builder::new().name("discord-detect".into()).spawn(|| {
-            let detected = detect_discord_scheme_handler();
-            DISCORD_HANDLER_DETECTED.store(detected, Ordering::Relaxed);
-        });
-    }
-}
-
-/// Whether a registered Discord scheme handler has been detected on this machine.
-///
-/// Triggers background detection if not yet started, and returns immediately without
-/// blocking the calling thread.
-pub fn is_discord_installed() -> bool {
-    ensure_discord_detection_started();
-    DISCORD_HANDLER_DETECTED.load(Ordering::Relaxed)
-}
-
-/// The URL to use for Discord links: deep-links to the app if a handler is registered,
-/// else the web invite. Non-blocking (detection runs in the background).
-pub fn discord_url() -> &'static str {
-    if is_discord_installed() { artcraft_launcher_core::catalog::DISCORD_APP_URL } else { artcraft_launcher_core::catalog::DISCORD_URL }
-}
-
-#[cfg(windows)]
-fn detect_discord_scheme_handler() -> bool {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
-
-    for hive in [HKEY_CURRENT_USER, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE] {
-        let subkey = if hive == HKEY_CLASSES_ROOT { r"discord\shell\open\command" } else { r"Software\Classes\discord\shell\open\command" };
-        if let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(subkey, KEY_READ)
-            && let Ok(val) = key.get_value::<String, _>("")
-            && !val.trim().is_empty()
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(target_os = "macos")]
-fn detect_discord_scheme_handler() -> bool {
-    macos_discord_candidates(dirs::home_dir().as_deref()).iter().any(|app_dir| {
-        let plist_path = app_dir.join("Contents/Info.plist");
-        if let Ok(content) = std::fs::read_to_string(&plist_path) { content.contains("<string>discord</string>") } else { false }
-    })
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_discord_candidates(home: Option<&Path>) -> Vec<std::path::PathBuf> {
-    let apps = ["Discord.app", "Discord Canary.app", "Discord PTB.app", "Discord Development.app"];
-    let mut dirs = vec![std::path::PathBuf::from("/Applications")];
-    if let Some(home) = home {
-        dirs.push(home.join("Applications"));
-    }
-    let mut out = Vec::new();
-    for dir in dirs {
-        for app in apps {
-            out.push(dir.join(app));
-        }
-    }
-    out
-}
-
-#[cfg(target_os = "linux")]
-fn detect_discord_scheme_handler() -> bool {
-    // 1. Query xdg-mime for the registered scheme handler (on host or in flatpak sandbox).
-    let mime_query = if in_sandbox() {
-        capture("flatpak-spawn", &["--host", "xdg-mime", "query", "default", "x-scheme-handler/discord"], Duration::from_millis(800))
-    } else {
-        capture("xdg-mime", &["query", "default", "x-scheme-handler/discord"], Duration::from_millis(800))
-    };
-    if let Some(out) = mime_query {
-        let trimmed = out.trim();
-        if !trimmed.is_empty() && trimmed.ends_with(".desktop") {
-            return true;
-        }
-    }
-
-    // 2. Fall back to inspecting installed desktop files to ensure MimeType includes
-    // x-scheme-handler/discord (preventing silent failures as in Arch FS#76847).
-    for path in linux_discord_candidates(dirs::home_dir().as_deref()) {
-        if path.extension().is_some_and(|ext| ext == "desktop")
-            && let Ok(content) = std::fs::read_to_string(&path)
-            && content.lines().any(|line| {
-                let line = line.trim();
-                line.starts_with("MimeType=") && line.contains("x-scheme-handler/discord")
-            })
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn linux_discord_candidates(home: Option<&Path>) -> Vec<std::path::PathBuf> {
-    let mut files = vec![
-        std::path::PathBuf::from("/usr/share/applications/discord.desktop"),
-        std::path::PathBuf::from("/usr/share/applications/discord-canary.desktop"),
-        std::path::PathBuf::from("/usr/share/applications/discord-ptb.desktop"),
-        std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications/com.discordapp.Discord.desktop"),
-        std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications/com.discordapp.DiscordCanary.desktop"),
-        std::path::PathBuf::from("/var/lib/snapd/desktop/applications/discord_discord.desktop"),
-        std::path::PathBuf::from("/snap/bin/discord"),
-    ];
-    if let Some(home) = home {
-        files.push(home.join(".local/share/applications/discord.desktop"));
-        files.push(home.join(".local/share/applications/discord-canary.desktop"));
-        files.push(home.join(".local/share/applications/discord-ptb.desktop"));
-        files.push(home.join(".local/share/flatpak/exports/share/applications/com.discordapp.Discord.desktop"));
-        files.push(home.join(".local/share/flatpak/exports/share/applications/com.discordapp.DiscordCanary.desktop"));
-    }
-    files
-}
-
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn detect_discord_scheme_handler() -> bool {
-    false
-}
-
-/// Finds a program on `PATH`.
+/// Finds a program on `PATH`. The path returned is absolute: a relative `PATH` entry (`.`, `bin`)
+/// is taken from the working folder, as the shell does, so the result still names the same file
+/// after it is stored and used from elsewhere (launch accepts only absolute locations).
 pub(crate) fn which(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+    which_in(&path, std::env::current_dir().ok().as_deref(), name)
+}
+
+/// [`which`] over the given `PATH` value, with relative entries taken from `cwd`. Without a
+/// working folder, relative entries are skipped: what they name can't be said.
+fn which_in(path: &std::ffi::OsStr, cwd: Option<&Path>, name: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
+        .filter_map(|d| if d.is_absolute() { Some(d) } else { cwd.map(|c| c.join(d)) })
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 /// Starts an app binary from its own folder.
@@ -366,59 +319,6 @@ fn opener(target: &std::ffi::OsStr) -> Result<Command, String> {
     Ok(cmd)
 }
 
-/// Opens `primary_url` with the system's default handler. If opening fails (for example,
-/// if a custom scheme handler is not found or fails to execute), falls back to `fallback_url`.
-pub fn open_url_with_fallback(primary_url: &str, fallback_url: &str) {
-    let primary = primary_url.to_string();
-    let fallback = fallback_url.to_string();
-    std::thread::spawn(move || {
-        if !open_and_wait_success(&primary, Duration::from_millis(1500)) {
-            log::warn!("couldn't open {primary}; falling back to {fallback}");
-            let _ = open(std::ffi::OsStr::new(&fallback));
-        }
-    });
-}
-
-/// Starts the default system opener for `target` and returns `true` unless it fails to start
-/// or exits in error within `timeout`. An opener still running after `timeout` counts as
-/// success and is reaped in the background.
-///
-/// `explorer` exits with an error status even when it opens the target, so on Windows only a
-/// failure to start counts; the registry check in `detect_discord_scheme_handler` covers the rest.
-fn open_and_wait_success(target: &str, timeout: Duration) -> bool {
-    let mut cmd = match opener(std::ffi::OsStr::new(target)) {
-        Ok(cmd) => cmd,
-        Err(error) => {
-            log::warn!("couldn't resolve the system opener for {target}: {error}");
-            return false;
-        }
-    };
-    if cfg!(windows) {
-        return spawn_detached(cmd).is_ok();
-    }
-    let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("couldn't start the opener for {target}: {e}");
-            return false;
-        }
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
-            Ok(None) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return true;
-            }
-            Err(_) => return false,
-        }
-    }
-}
-
 /// Shows `path` selected in the file manager.
 pub fn reveal(path: &Path) -> Result<(), String> {
     if cfg!(target_os = "macos") {
@@ -463,6 +363,259 @@ fn explorer_select_arg(path: &Path) -> Option<std::ffi::OsString> {
     arg.push(s.replace('/', "\\"));
     arg.push("\"");
     Some(arg)
+}
+
+/// The PowerShell script that restarts Claude Desktop on Windows. Its processes are picked by
+/// install folder (the Microsoft Store package or the classic per-user install), never by name
+/// alone: `claude.exe` is also Claude Code's command-line program, whose sessions must keep running.
+/// It is started again through its Start menu entry, which works for both installs.
+pub const CLAUDE_DESKTOP_RESTART_PS: &str = r#"$ErrorActionPreference = 'Stop'
+$app = Get-StartApps | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1
+if (-not $app) { throw 'Claude Desktop is not in the Start menu.' }
+$running = @(Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\WindowsApps\Claude_*' -or $_.Path -like '*\AnthropicClaude\*' })
+$running | Stop-Process -Force -ErrorAction SilentlyContinue
+foreach ($p in $running) { $null = $p.WaitForExit(10000) }
+Start-Process ('shell:AppsFolder\' + $app.AppID)
+"#;
+
+/// The AppleScript that quits Claude Desktop on macOS (as Quit in its menu does, waiting up to
+/// 10 s), before `open -a Claude` starts it again.
+pub const CLAUDE_DESKTOP_QUIT_APPLESCRIPT: &str = r#"if application "Claude" is running then
+  tell application "Claude" to quit
+  repeat 50 times
+    if application "Claude" is not running then exit repeat
+    delay 0.2
+  end repeat
+end if"#;
+
+/// Quit Claude Desktop and start it again, so it loads the MCP servers in its configuration.
+pub fn restart_claude_desktop() -> Result<(), String> {
+    if cfg!(windows) {
+        let exe = windows_system_program(r"System32\WindowsPowerShell\v1.0\powershell.exe")?;
+        let mut cmd = command(exe);
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", CLAUDE_DESKTOP_RESTART_PS]);
+        run_command(cmd, "powershell", Duration::from_secs(30)).map(|_| ())
+    } else if cfg!(target_os = "macos") {
+        run("osascript", &["-e", CLAUDE_DESKTOP_QUIT_APPLESCRIPT], Duration::from_secs(20))?;
+        run("open", &["-a", "Claude"], Duration::from_secs(10)).map(|_| ())
+    } else {
+        Err("restarting Claude Desktop isn't supported on this system".into())
+    }
+}
+
+/// Creates a `.lnk` on the user's Desktop that opens `target`.
+///
+/// Windows only. Uses the shell Desktop folder (`dirs::desktop_dir`), which follows OneDrive
+/// redirection. Does not overwrite an existing desktop entry of the same name (file, directory,
+/// or symlink), including against races with another creator.
+#[cfg(windows)]
+pub fn create_desktop_shortcut(name: &str, target: &Path) -> Result<(), String> {
+    let desktop = dirs::desktop_dir().ok_or_else(|| "couldn't find the Desktop folder".to_string())?;
+    create_desktop_shortcut_in(&desktop, name, target)
+}
+
+/// Same as [`create_desktop_shortcut`], but writes into `desktop` (for tests and callers that
+/// already resolved the Desktop folder).
+#[cfg(windows)]
+pub(crate) fn create_desktop_shortcut_in(desktop: &Path, name: &str, target: &Path) -> Result<(), String> {
+    // Must be a real executable path (not a missing path or a directory).
+    if !target.is_file() {
+        return Err(format!("{} isn't where it was installed", target.display()));
+    }
+    let lnk = desktop.join(format!("{name}.lnk"));
+    // symlink_metadata does not follow links: a dangling symlink still counts as occupied.
+    if std::fs::symlink_metadata(&lnk).is_ok() {
+        return Err(format!("A desktop shortcut named {name} already exists"));
+    }
+    // Prefer a normal path without the `\\?\` prefix — .lnk targets work better that way.
+    let target = dunce::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    // mslnk panics on non-UTF-8 paths; fail with a toast instead of killing the worker thread.
+    if target.to_str().is_none() {
+        return Err("path isn't valid Unicode".into());
+    }
+
+    // Pure Rust MS-SHLINK writer (no PowerShell). See docs/incident-2026-10-windows-antivirus.md.
+    let mut link = mslnk::ShellLink::new(&target).map_err(|e| e.to_string())?;
+    if let Some(dir) = target.parent().and_then(|p| p.to_str()) {
+        link.set_working_dir(Some(dir.to_string()));
+    }
+
+    // Write to a sibling temp file, then publish with CREATE_NEW so we never truncate a
+    // destination that appeared after the metadata check (and never follow a symlink).
+    let temp = desktop.join(format!(".{name}.{}.lnk.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    if let Err(e) = link.create_lnk(&temp) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.to_string());
+    }
+    match publish_new_file(&temp, &lnk) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(format!("A desktop shortcut named {name} already exists"))
+            } else {
+                Err(format!("couldn't publish the desktop shortcut: {e}"))
+            }
+        }
+    }
+}
+
+/// Copies `temp` onto `dest` only if `dest` does not already exist (no follow, no truncate).
+#[cfg(windows)]
+fn publish_new_file(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut src = std::fs::File::open(temp)?;
+    let mut dest_file = std::fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+    let mut buf = Vec::new();
+    src.read_to_end(&mut buf)?;
+    dest_file.write_all(&buf)?;
+    dest_file.sync_all()?;
+    drop(dest_file);
+    let _ = std::fs::remove_file(temp);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn create_desktop_shortcut(_name: &str, _target: &Path) -> Result<(), String> {
+    Err("desktop shortcuts are only supported on Windows".into())
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod desktop_shortcut_tests {
+    use super::*;
+    use std::fs;
+    use std::io::{Read, Write};
+
+    fn write_fake_exe(dir: &Path, file_name: &str) -> PathBuf {
+        let path = dir.join(file_name);
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(b"MZ").unwrap();
+        path
+    }
+
+    fn read_all(path: &Path) -> Vec<u8> {
+        let mut data = Vec::new();
+        fs::File::open(path).unwrap().read_to_end(&mut data).unwrap();
+        data
+    }
+
+    /// MS-SHLINK stores string data as UTF-16 LE; search for `s` in that encoding.
+    fn lnk_contains_utf16(data: &[u8], s: &str) -> bool {
+        let needle: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        if needle.is_empty() {
+            return false;
+        }
+        data.windows(needle.len()).any(|w| w == needle.as_slice())
+    }
+
+    fn assert_lnk_points_at(lnk: &Path, target: &Path) {
+        let data = read_all(lnk);
+        assert!(data.len() >= 0x4c, "too small for a .lnk: {} bytes", data.len());
+        assert_eq!(&data[0..4], &0x4Cu32.to_le_bytes(), "bad ShellLink header size");
+
+        // Match production: dunce::canonicalize before reading parent (avoids 8.3 vs long mismatch).
+        let target = dunce::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let file_name = target.file_name().and_then(|n| n.to_str()).expect("utf-8 file name");
+        let parent = target.parent().and_then(|p| p.to_str()).expect("utf-8 parent").to_owned();
+
+        assert!(lnk_contains_utf16(&data, file_name), "shortcut missing target file name {file_name:?} as UTF-16 ({} bytes)", data.len());
+        assert!(
+            lnk_contains_utf16(&data, &parent) || lnk_contains_utf16(&data, &parent.replace('/', "\\")),
+            "shortcut missing working directory {parent:?} as UTF-16 ({} bytes)",
+            data.len()
+        );
+    }
+
+    #[test]
+    fn rejects_missing_target() {
+        let desktop = tempfile::tempdir().unwrap();
+        let missing = desktop.path().join("gone.exe");
+        let err = create_desktop_shortcut_in(desktop.path(), "App", &missing).unwrap_err();
+        assert!(err.contains("isn't where it was installed"), "{err}");
+    }
+
+    #[test]
+    fn rejects_directory_as_target() {
+        let desktop = tempfile::tempdir().unwrap();
+        let dir = desktop.path().join("not-an-exe");
+        fs::create_dir(&dir).unwrap();
+        let err = create_desktop_shortcut_in(desktop.path(), "App", &dir).unwrap_err();
+        assert!(err.contains("isn't where it was installed"), "{err}");
+    }
+
+    #[test]
+    fn refuses_to_overwrite_existing_shortcut() {
+        let desktop = tempfile::tempdir().unwrap();
+        let target = write_fake_exe(desktop.path(), "app.exe");
+        let lnk = desktop.path().join("PhotoCraft.lnk");
+        fs::write(&lnk, b"existing-user-shortcut").unwrap();
+        let err = create_desktop_shortcut_in(desktop.path(), "PhotoCraft", &target).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read(&lnk).unwrap(), b"existing-user-shortcut");
+    }
+
+    #[test]
+    fn refuses_to_overwrite_dangling_symlink() {
+        let desktop = tempfile::tempdir().unwrap();
+        let target = write_fake_exe(desktop.path(), "app.exe");
+        let lnk = desktop.path().join("Dangle.lnk");
+        // Creating symlinks on Windows needs SeCreateSymbolicLinkPrivilege or Developer Mode.
+        match std::os::windows::fs::symlink_file(desktop.path().join("missing-target.exe"), &lnk) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("skipping dangling-symlink test: privilege not held ({e})");
+                return;
+            }
+            Err(e) => panic!("symlink_file failed: {e}"),
+        }
+        let err = create_desktop_shortcut_in(desktop.path(), "Dangle", &target).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(fs::symlink_metadata(&lnk).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(desktop.path().join("app.exe")).unwrap(), b"MZ");
+    }
+
+    #[test]
+    fn create_new_publish_fails_if_dest_appears() {
+        let desktop = tempfile::tempdir().unwrap();
+        let target = write_fake_exe(desktop.path(), "app.exe");
+        let lnk = desktop.path().join("Race.lnk");
+        fs::write(&lnk, b"racer").unwrap();
+        let err = create_desktop_shortcut_in(desktop.path(), "Race", &target).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read(&lnk).unwrap(), b"racer");
+    }
+
+    #[test]
+    fn creates_shortcut_with_spaces_and_non_ascii_target_and_workdir() {
+        let desktop = tempfile::tempdir().unwrap();
+        // Non-ASCII folder + spaced exe name: both should show up in the .lnk string data.
+        let sub = desktop.path().join("приложения apps");
+        fs::create_dir(&sub).unwrap();
+        let target = write_fake_exe(&sub, "my app.exe");
+        create_desktop_shortcut_in(desktop.path(), "My App", &target).unwrap();
+        let lnk = desktop.path().join("My App.lnk");
+        assert_lnk_points_at(&lnk, &target);
+    }
+
+    #[test]
+    fn creates_shortcut_for_name_with_apostrophe() {
+        let desktop = tempfile::tempdir().unwrap();
+        let target = write_fake_exe(desktop.path(), "app.exe");
+        create_desktop_shortcut_in(desktop.path(), "App's Tool", &target).unwrap();
+        assert_lnk_points_at(&desktop.path().join("App's Tool.lnk"), &target);
+    }
+
+    #[test]
+    fn uses_provided_desktop_folder_not_a_hardcoded_path() {
+        let redirected = tempfile::tempdir().unwrap();
+        let target = write_fake_exe(redirected.path(), "app.exe");
+        create_desktop_shortcut_in(redirected.path(), "Redirected", &target).unwrap();
+        let lnk = redirected.path().join("Redirected.lnk");
+        assert_lnk_points_at(&lnk, &target);
+        assert!(!PathBuf::from("Redirected.lnk").exists());
+    }
 }
 
 /// Whether a process started from inside `path` (an exe, an AppImage, or a `.app`) is running.
@@ -529,6 +682,24 @@ mod tests {
     use std::process::Child;
 
     use super::*;
+
+    /// A program found through a relative `PATH` entry comes back as an absolute path, so it is
+    /// still a launchable location once stored.
+    #[test]
+    fn which_makes_a_relative_path_entry_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin").join("wordcraft"), b"").unwrap();
+        let path = std::env::join_paths([Path::new("bin"), Path::new("other")]).unwrap();
+        let found = which_in(&path, Some(dir.path()), "wordcraft").unwrap();
+        assert!(found.is_absolute() && found.is_file(), "{found:?}");
+        assert_eq!(found, dir.path().join("bin").join("wordcraft"));
+        // An absolute entry is used as it is; without a working folder a relative one is skipped.
+        let abs = std::env::join_paths([dir.path().join("bin")]).unwrap();
+        assert_eq!(which_in(&abs, None, "wordcraft"), Some(dir.path().join("bin").join("wordcraft")));
+        assert_eq!(which_in(&path, None, "wordcraft"), None);
+        assert_eq!(which_in(&path, Some(dir.path()), "missing"), None);
+    }
 
     struct RunningProbe(Child);
 
@@ -623,6 +794,16 @@ mod run_tests {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_is_told_apart_from_a_helper_that_cannot_start() {
+        let mut slow = command("sleep");
+        slow.arg("5");
+        assert!(matches!(run_command_bounded(slow, "sleep", Duration::from_millis(100)), Err(RunError::TimedOut(_))));
+        let missing = command("/nonexistent/craft-helper");
+        assert!(matches!(run_command_bounded(missing, "helper", Duration::from_secs(5)), Err(RunError::Failed(_))));
+    }
+
     #[test]
     fn a_silent_failure_and_a_success() {
         let (program, args) = shell("exit 4");
@@ -630,6 +811,18 @@ mod run_tests {
         assert!(err.starts_with(&format!("{program} failed")), "{err}");
         let (program, args) = shell("echo hello");
         assert_eq!(run(program, &args, Duration::from_secs(30)).map(|out| out.trim().to_string()), Ok("hello".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_output_keeps_both_streams_when_a_helper_exits_nonzero() {
+        let output =
+            run_with_output("/bin/sh", &["-c", "printf 'assessments disabled\\n'; printf 'diagnostic\\n' >&2; exit 1"], Duration::from_secs(30))
+                .unwrap();
+        assert!(!output.success);
+        assert_eq!(output.code, Some(1));
+        assert_eq!(output.stdout, "assessments disabled\n");
+        assert_eq!(output.stderr, "diagnostic\n");
     }
 }
 
@@ -662,37 +855,6 @@ mod explorer_tests {
     fn explorer_select_uses_backslashes() {
         let arg = explorer_select_arg(Path::new("C:/Users/A B/AppData/Local/ArtCraft Launcher/apps/photocraft.exe"));
         assert_eq!(arg.unwrap(), r#"/select,"C:\Users\A B\AppData\Local\ArtCraft Launcher\apps\photocraft.exe""#);
-    }
-}
-
-#[cfg(test)]
-mod discord_tests {
-    use super::*;
-
-    #[test]
-    fn linux_candidates_include_flatpak_and_system_paths() {
-        let fake_home = Path::new("/home/testuser");
-        let candidates = linux_discord_candidates(Some(fake_home));
-        assert!(candidates.iter().any(|p| p.ends_with("com.discordapp.Discord.desktop")));
-        assert!(candidates.iter().any(|p| p == Path::new("/home/testuser/.local/share/applications/discord.desktop")));
-        assert!(candidates.iter().any(|p| p == Path::new("/usr/share/applications/discord.desktop")));
-        assert!(candidates.iter().any(|p| p == Path::new("/snap/bin/discord")));
-    }
-
-    #[test]
-    fn macos_candidates_include_standard_apps() {
-        let fake_home = Path::new("/Users/testuser");
-        let candidates = macos_discord_candidates(Some(fake_home));
-        assert!(candidates.iter().any(|p| p == Path::new("/Applications/Discord.app")));
-        assert!(candidates.iter().any(|p| p == Path::new("/Users/testuser/Applications/Discord.app")));
-        assert!(candidates.iter().any(|p| p == Path::new("/Applications/Discord Canary.app")));
-    }
-
-    #[test]
-    fn discord_url_gives_app_or_web_url() {
-        use artcraft_launcher_core::catalog::{DISCORD_APP_URL, DISCORD_URL};
-        let url = discord_url();
-        assert!(url == DISCORD_URL || url == DISCORD_APP_URL);
     }
 }
 
@@ -773,6 +935,7 @@ mod inherited_pipe_tests {
         // The direct child has to start a second test process and fill both pipes before the
         // deadline, which can take seconds on a slow or emulated machine. An attempt where it
         // didn't get that far says nothing about inherited pipes: retry with a longer deadline.
+        const MAX_DEADLINE: Duration = Duration::from_secs(16);
         let mut deadline = Duration::from_secs(1);
         loop {
             let holder = StopHolder(tempfile::tempdir().unwrap());
@@ -781,16 +944,17 @@ mod inherited_pipe_tests {
             let start = Instant::now();
             let result = run(exe.to_str().unwrap(), &args, deadline);
             let elapsed = start.elapsed();
-            if !holder.0.path().join("parent-returning").exists() && deadline < Duration::from_secs(16) {
+            let parent_returned = holder.0.path().join("parent-returning").exists();
+            // The child timing out says nothing about the inherited pipes; its own deadline
+            // expired first, as does an attempt that never reached the marker.
+            let child_timeout = matches!(&result, Err(error) if error.contains("didn't finish within"));
+            if (!parent_returned || child_timeout) && deadline < MAX_DEADLINE {
                 deadline *= 4;
                 continue;
             }
-            assert!(holder.0.path().join("parent-returning").exists(), "direct child did not exit its fixture within {deadline:?}");
-            assert!(
-                matches!(&result, Err(error) if error.contains("didn't finish within")),
-                "expected a pipe deadline error; helper returned success: {}, elapsed: {elapsed:?}",
-                result.is_ok()
-            );
+            assert!(parent_returned, "direct child did not exit its fixture within {deadline:?}");
+            let pipe_timeout = matches!(&result, Err(error) if error.contains("still being captured at the"));
+            assert!(pipe_timeout, "expected the inherited-pipe deadline, not the child's; helper returned {result:?}, elapsed: {elapsed:?}");
             // The descendant would hold the pipes for HOLD, far past this bound.
             assert!(deadline * 2 < HOLD);
             assert!(elapsed < deadline * 2, "capture exceeded its caller deadline {deadline:?}: {elapsed:?}");

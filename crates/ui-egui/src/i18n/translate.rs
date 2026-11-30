@@ -1,21 +1,25 @@
 //! Looking strings up in the language the UI is drawn in.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use super::lang::{LANGUAGES, Lang};
 
-/// Index into [`LANGUAGES`] of the language the UI is drawn in this frame.
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Draw locale belongs to this renderer's thread, just like its font gate.
+    /// New threads start in English until their own UI frame chooses a language.
+    static CURRENT: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Set the UI language for drawing (the shell calls this once per frame from the preference), so
 /// widgets can translate without every call site carrying a language around.
+/// This affects only the calling thread; background formatting can pass an explicit [`Lang`].
 pub fn set_current(lang: Lang) {
-    CURRENT.store(lang.index(), Ordering::Relaxed);
+    CURRENT.set(lang.index());
 }
 
 /// The language the UI is drawn in.
 pub fn current() -> Lang {
-    LANGUAGES.get(CURRENT.load(Ordering::Relaxed)).map_or(Lang::EN, Lang)
+    LANGUAGES.get(CURRENT.get()).map_or(Lang::EN, Lang)
 }
 
 /// Does `lang` have a catalog entry for this plain string? (English never does: it is the source.)
@@ -32,17 +36,17 @@ pub fn t(s: &str) -> &str {
 pub fn tr(lang: Lang, s: &str) -> &str {
     #[cfg(test)]
     strict::check(lang);
-    lang.catalog().plain(s).unwrap_or(s)
+    artcraft_launcher_core::brand::rebrand(lang.catalog().plain(s).unwrap_or(s))
 }
 
 /// Like [`tr`], for an English string that needs a disambiguating `context`.
 pub fn tr_ctx<'a>(lang: Lang, context: &str, s: &'a str) -> &'a str {
-    lang.catalog().contextual(context, s).unwrap_or_else(|| tr(lang, s))
+    lang.catalog().contextual(context, s).map_or_else(|| tr(lang, s), artcraft_launcher_core::brand::rebrand)
 }
 
 /// A string keyed by its command id, falling back to the translation of the English `label`.
 pub fn tr_id<'a>(lang: Lang, id: &str, label: &'a str) -> &'a str {
-    lang.catalog().id(id).unwrap_or_else(|| tr(lang, label))
+    lang.catalog().id(id).map_or_else(|| tr(lang, label), artcraft_launcher_core::brand::rebrand)
 }
 
 /// [`tr_id`] in the current language.
@@ -52,6 +56,36 @@ pub fn t_id<'a>(id: &str, label: &'a str) -> &'a str {
 
 #[cfg(test)]
 pub(crate) use strict::{StrictCjkDrawing, drew_cjk};
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_rendering_threads_keep_their_own_draw_language() {
+        set_current(Lang::ZH_CN);
+        let english_ready = Barrier::new(2);
+        let chinese_selected = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let initial = current();
+                set_current(Lang::EN);
+                english_ready.wait();
+                chinese_selected.wait();
+                assert_eq!(initial, Lang::EN, "new renderers do not inherit another thread's draw language");
+                assert_eq!(t("Settings"), tr(Lang::EN, "Settings"), "another renderer must not change this frame's language");
+            });
+            scope.spawn(|| {
+                english_ready.wait();
+                set_current(Lang::ZH_CN);
+                chinese_selected.wait();
+                assert_eq!(t("Settings"), tr(Lang::ZH_CN, "Settings"));
+            });
+        });
+        assert_eq!(current(), Lang::ZH_CN, "child frames must not change their parent renderer's locale");
+    }
+}
 
 /// Fill `{name}` placeholders in one pass. Values and unknown placeholders stay as written.
 pub fn fmt(template: &str, args: &[(&str, &str)]) -> String {
@@ -79,7 +113,7 @@ pub fn trn(lang: Lang, n: u64, one: &str, other: &str) -> String {
     let idx = (lang.0.plural)(n);
     let english = if n == 1 { one } else { other };
     let text = lang.catalog().plural(&format!("{one}|{other}"), idx).unwrap_or(english);
-    fmt(text, &[("n", &n.to_string())])
+    artcraft_launcher_core::brand::rebrand_owned(fmt(text, &[("n", &n.to_string())]))
 }
 
 /// [`trn`] in the current language.
@@ -91,7 +125,7 @@ pub fn tn(n: u64, one: &str, other: &str) -> String {
 /// the parts of a message a template's placeholders stand for (names, versions, reasons), stay
 /// as they are.
 pub fn message(lang: Lang, s: &str) -> String {
-    lang.catalog().message(s).unwrap_or_else(|| s.to_string())
+    artcraft_launcher_core::brand::rebrand_owned(lang.catalog().message(s).unwrap_or_else(|| s.to_string()))
 }
 
 /// [`message`] in the current language, remembering the last answer: the status bar asks for the

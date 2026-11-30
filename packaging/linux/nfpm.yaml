@@ -14,13 +14,14 @@ section: utils
 priority: optional
 maintainer: ${ARTCRAFT_LAUNCHER_MAINTAINER}
 vendor: Learning Machines LLC
-homepage: https://github.com/storytold/craft-launcher
+homepage: https://github.com/mirasins/mirai-launcher
 license: MIT OR Apache-2.0
 description: |-
   Install, update and launch the Craft App Suite.
-  ArtCraft Launcher lists PhotoCraft, LightCraft, FilmCraft, DesignCraft,
-  VectorCraft, PdfCraft, EffectCraft, WordCraft, DeckCraft, GridCraft, CADCraft,
-  SoundCraft and FigCraft, installs the right build for this computer and keeps
+  Mirai Launcher lists PhotoCraft, LightCraft, FilmCraft, DesignCraft,
+  VectorCraft, EffectCraft, CADCraft, SoundCraft and FigCraft, and the
+  Mirai apps Mirai Reader, Mirai Words, Mirai Presentations and Mirai
+  Calc, installs the right build for this computer and keeps
   them up to date from GitHub releases. It can live in the system tray.
 
 # The binary links only glibc and libgcc_s directly. Windowing (X11/Wayland, xkbcommon) and the
@@ -69,6 +70,10 @@ overrides:
 contents:
   - src: ${STAGE}/usr/bin/artcraft-launcher
     dst: /usr/bin/artcraft-launcher
+    file_info: { mode: 0755 }
+  # The craft-ai-mcp gateway the launcher ships (Settings › AI agents).
+  - src: ${STAGE}/usr/bin/craft-ai-mcp
+    dst: /usr/bin/craft-ai-mcp
     file_info: { mode: 0755 }
   - src: ${STAGE}/usr/share/
     dst: /usr/share/

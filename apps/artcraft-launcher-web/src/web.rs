@@ -6,7 +6,7 @@ use std::rc::Rc;
 use artcraft_launcher_core::details::{AppDetails, MAX_SCREENSHOT_BYTES, looks_like_jpeg};
 use artcraft_launcher_core::protocol::{Backend, Capabilities, Command, Event, LatestRelease, Origin, Source};
 use artcraft_launcher_core::release::{self, Release};
-use artcraft_launcher_core::{Arch, Os, Platform, SUITE, catalog, version};
+use artcraft_launcher_core::{Arch, Os, Platform, catalog, version};
 use artcraft_launcher_ui_egui::{Host, LauncherUi, Settings, i18n};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -173,9 +173,17 @@ impl WebBackend {
         let pre = self.prereleases;
         wasm_bindgen_futures::spawn_local(async move {
             events.borrow_mut().push(Event::CheckStarted);
+            crate::hosted_catalog::refresh_once().await;
+            events.borrow_mut().push(Event::CatalogUpdated);
+            ctx.request_repaint();
             let mut limited = None;
-            for app in &SUITE {
-                let latest = latest(app.repo, pre).await;
+            for app in artcraft_launcher_core::hosted_catalog::apps() {
+                let query = release::ReleaseQuery::for_app(app, app.repo);
+                let mut latest = latest(&query, pre).await;
+                // No release under `repo`: its former name may have one (storytold/craft-launcher#1593).
+                if let (Ok(LatestRelease::None), Some(former)) = (&latest, query.former()) {
+                    latest = self::latest(&former, pre).await;
+                }
                 if let Err(Some(reset)) = &latest {
                     limited = Some(*reset);
                 }
@@ -185,7 +193,7 @@ impl WebBackend {
                 events.borrow_mut().push(Event::Latest { app: app.id.to_string(), latest, from: Origin::GitHub });
                 ctx.request_repaint();
             }
-            if let Ok(LatestRelease::Found(r)) = latest(catalog::LAUNCHER_REPO, false).await
+            if let Ok(LatestRelease::Found(r)) = latest(&release::ReleaseQuery::for_app(&catalog::LAUNCHER, catalog::LAUNCHER_REPO), false).await
                 && let (Some(l), Some(c)) = (r.version.as_ref(), version::parse(env!("CARGO_PKG_VERSION")))
                 && version::is_newer(l, &c)
             {
@@ -243,7 +251,8 @@ async fn picture(url: &str) -> Result<Vec<u8>, PictureError> {
 }
 
 /// The latest release; `Err(Some(reset))` when rate-limited, `Err(None)` on other failures.
-async fn latest(repo: &str, prereleases: bool) -> Result<LatestRelease, Option<i64>> {
+async fn latest(query: &release::ReleaseQuery, prereleases: bool) -> Result<LatestRelease, Option<i64>> {
+    let repo = query.repo.as_str();
     let url = if prereleases {
         format!("https://api.github.com/repos/{repo}/releases?per_page=30")
     } else {
@@ -267,10 +276,14 @@ async fn latest(repo: &str, prereleases: bool) -> Result<LatestRelease, Option<i
     }
     let text = JsFuture::from(resp.text().map_err(|_| None)?).await.map_err(|_| None)?.as_string().ok_or(None)?;
     let found: Option<Release> = if prereleases {
-        release::parse_github_release_list(&text, repo, true).map_err(|_| None)?
+        release::parse_github_release_list(&text, repo, true, query.separate_nightly).map_err(|_| None)?
     } else {
         Some(release::parse_github_release(&text, repo).map_err(|_| None)?)
     };
+    // A separately channelled app's Nightly is never its ordinary latest release.
+    if found.as_ref().is_some_and(|r| !release::ordinary_release_allowed(query.separate_nightly, r)) {
+        return Err(None);
+    }
     Ok(found.map_or(LatestRelease::None, LatestRelease::Found))
 }
 
@@ -320,7 +333,7 @@ impl Backend for WebBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities { manage_apps: false, reveal_label: "", self_update: false }
+        Capabilities { manage_apps: false, reveal_label: "", self_update: false, desktop_shortcuts: false }
     }
 
     fn platform(&self) -> Option<Platform> {
