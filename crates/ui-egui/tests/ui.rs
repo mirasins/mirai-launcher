@@ -2480,11 +2480,11 @@ fn search_popup_finds_apps_outside_the_page_filter() {
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
     h.run_steps(2);
-    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search apps").type_text("DeckCraft");
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search apps").type_text("Mirai Presentations");
     h.run_steps(3);
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
-    h.get_by_role_and_label(egui::accesskit::Role::Dialog, "App details: DeckCraft");
+    h.get_by_role_and_label(egui::accesskit::Role::Dialog, "App details: Mirai Presentations");
     // The query that found it does not hide the installed apps behind the drawer.
     assert!(!h.state().as_ref().unwrap().visible_ids_for_test().is_empty());
 }
@@ -2504,12 +2504,12 @@ fn search_popup_only_finds_hidden_apps_in_the_hidden_filter() {
         h.run_steps(2);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
         h.run_steps(2);
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search apps").type_text("DeckCraft");
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search apps").type_text("Mirai Presentations");
         h.run_steps(3);
         h.key_press(egui::Key::Enter);
         h.run_steps(4);
         assert_eq!(
-            h.query_all_by_role_and_label(egui::accesskit::Role::Dialog, "App details: DeckCraft").count(),
+            h.query_all_by_role_and_label(egui::accesskit::Role::Dialog, "App details: Mirai Presentations").count(),
             usize::from(filter == Filter::Hidden)
         );
     }
@@ -2728,7 +2728,7 @@ fn pin_drag_reorders_rows_in_the_wide_table() {
     h.state_mut().as_mut().unwrap().settings.pinned = vec!["photocraft".into(), "lightcraft".into(), "wordcraft".into()];
     h.run_steps(4);
     let from = h.get_by_label("Reorder PhotoCraft").rect().center();
-    let target = h.get_by_label("Reorder WordCraft").rect();
+    let target = h.get_by_label("Reorder Mirai Words").rect();
     h.hover_at(from);
     h.run_steps(2);
     h.drag_at(from);
@@ -2736,7 +2736,7 @@ fn pin_drag_reorders_rows_in_the_wide_table() {
     h.hover_at(from + egui::vec2(0.0, -8.0));
     h.run_steps(2);
     assert!(h.state().as_ref().unwrap().pin_dragging_for_test());
-    // Release in the lower half of WordCraft's row, on its grip.
+    // Release in the lower half of Mirai Words' row, on its grip.
     h.drop_at(egui::pos2(target.center().x, target.bottom() - 2.0));
     h.run_steps(2);
     assert_eq!(h.state().as_ref().unwrap().settings.pinned, ["lightcraft", "wordcraft", "photocraft"]);
@@ -2749,9 +2749,9 @@ fn pin_drag_reorders_rows_in_the_wide_table() {
 /// that refusal and now asserts the reorder instead.
 fn pin_drag_in_the_wide_table_crosses_installed_and_not_installed() {
     for (pins, from, onto, expected) in [
-        (["photocraft", "pdfcraft"], "PhotoCraft", "PdfCraft", ["pdfcraft", "photocraft"]),
-        (["pdfcraft", "photocraft"], "PdfCraft", "PhotoCraft", ["photocraft", "pdfcraft"]),
-        (["pdfcraft", "cadcraft"], "PdfCraft", "CADCraft", ["cadcraft", "pdfcraft"]),
+        (["photocraft", "pdfcraft"], "PhotoCraft", "Mirai Reader", ["pdfcraft", "photocraft"]),
+        (["pdfcraft", "photocraft"], "Mirai Reader", "PhotoCraft", ["photocraft", "pdfcraft"]),
+        (["pdfcraft", "cadcraft"], "Mirai Reader", "CADCraft", ["cadcraft", "pdfcraft"]),
     ] {
         let (mut h, _) = harness(ViewMode::Table, egui::Theme::Dark, true);
         h.set_size(egui::vec2(1300.0, 1200.0));
@@ -4711,9 +4711,9 @@ fn release_fact_cards_align_and_platform_names_appear_above_icons() {
 
     let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
     h.run_steps(8);
-    h.get_by_label("PdfCraft details").scroll_to_me();
+    h.get_by_label("Mirai Reader details").scroll_to_me();
     h.run_steps(3);
-    h.get_by_label("PdfCraft details").click();
+    h.get_by_label("Mirai Reader details").click();
     h.run_steps(10);
 
     let card_for = |label| {
@@ -6991,20 +6991,20 @@ fn hidden_installed_apps_keep_the_sort_picker_in_grid_and_table() {
         h.run_steps(3);
         h.get_by_label("Name (Z–A)").click();
         h.run_steps(4);
-        assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), ["wordcraft", "photocraft"]);
+        assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), ["photocraft", "wordcraft"]);
         let order = sent.borrow().iter().rev().find_map(|command| match command {
             Command::DownloadOrder(order) => Some(order.clone()),
             _ => None,
         });
-        assert_eq!(order.unwrap(), ["wordcraft", "photocraft"]);
+        assert_eq!(order.unwrap(), ["photocraft", "wordcraft"]);
         let (word, photo) = match view {
-            ViewMode::Grid => (h.get_by_label("WordCraft details").rect(), h.get_by_label("PhotoCraft details").rect()),
+            ViewMode::Grid => (h.get_by_label("Mirai Words details").rect(), h.get_by_label("PhotoCraft details").rect()),
             ViewMode::Table => (
-                h.get_by_role_and_label(egui::accesskit::Role::Label, "WordCraft").rect(),
+                h.get_by_role_and_label(egui::accesskit::Role::Label, "Mirai Words").rect(),
                 h.get_by_role_and_label(egui::accesskit::Role::Label, "PhotoCraft").rect(),
             ),
         };
-        assert!(word.top() < photo.top() || (word.top() == photo.top() && word.left() < photo.left()));
+        assert!(photo.top() < word.top() || (photo.top() == word.top() && photo.left() < word.left()));
     }
 }
 
