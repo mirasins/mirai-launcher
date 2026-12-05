@@ -184,11 +184,8 @@ fn check_settings_layout() {
             h.run_steps(8);
             let mut on_screen: Vec<egui::Rect> = Vec::new();
             for (i, label) in links.iter().enumerate() {
-                let candidates: Vec<egui::Rect> = h
-                    .query_all_by_label(label)
-                    .map(|n| n.rect())
-                    .filter(|r| r.height() > 20.0 && screen.contains_rect(*r))
-                    .collect();
+                let candidates: Vec<egui::Rect> =
+                    h.query_all_by_label(label).map(|n| n.rect()).filter(|r| r.height() > 20.0 && screen.contains_rect(*r)).collect();
                 assert!(candidates.len() <= 1, "{width}x{height}: settings link {label} appears twice on screen: {candidates:?}");
                 if let Some(rect) = candidates.first() {
                     seen[i] = true;

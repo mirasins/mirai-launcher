@@ -6919,11 +6919,8 @@ fn redesigned_header_adapts_below_1200_px_and_moves_search_when_narrow() {
         h.run_steps(6);
         assert!(h.query_by_label("Craft App Suite").is_none(), "{width}: legacy 48px header must stay retired");
         assert!(h.query_by_label("Show apps as a table").is_none(), "{width}: legacy view toggle must stay retired");
-        let brand = h
-            .get_all_by_role_and_label(egui::accesskit::Role::Button, "Mirai")
-            .find(|n| n.rect().top() <= 20.0)
-            .expect("header brand button")
-            .rect();
+        let brand =
+            h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Mirai").find(|n| n.rect().top() <= 20.0).expect("header brand button").rect();
         assert!((brand.height() - 62.0).abs() <= 1.0, "{width}: brand height {brand:?}");
         let header_bottom = brand.bottom();
         let apps = h.get_by_label("Apps").rect();
