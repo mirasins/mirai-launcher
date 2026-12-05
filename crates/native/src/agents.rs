@@ -287,7 +287,8 @@ pub(crate) fn flatpak_agent_args(app: &CraftApp) -> Result<Vec<String>, &'static
 
 #[cfg(target_os = "linux")]
 fn flatpak_registry_args(config: &Path, dir: &Path, flags: Option<&str>) -> Result<Vec<String>, &'static str> {
-    if dir != config.join("ArtCraft/mcp") {
+    // Only Mirai's default registry (`Mirai/mcp`) is shared with Flatpak; a CRAFT_MCP_DIR override is not.
+    if dir != default_mcp_dir(config) {
         return Err(FLATPAK_REGISTRY_OVERRIDE);
     }
     flatpak_consent_args(config, dir, flags).ok_or(FLATPAK_REGISTRY_SETUP_FAILED)
@@ -295,15 +296,15 @@ fn flatpak_registry_args(config: &Path, dir: &Path, flags: Option<&str>) -> Resu
 
 #[cfg(target_os = "linux")]
 fn flatpak_consent_args(config: &Path, dir: &Path, inherited_flags: Option<&str>) -> Option<Vec<String>> {
-    // CRAFT_MCP_DIR can name an arbitrary folder. Only the dedicated default registry is shared.
-    if !config.is_absolute() || dir != config.join("ArtCraft/mcp") {
+    // CRAFT_MCP_DIR can name an arbitrary folder. Only the dedicated default Mirai registry is shared.
+    if !config.is_absolute() || dir != default_mcp_dir(config) {
         return None;
     }
     // Mount the directory even before consent is on. The launcher creates, replaces and removes
     // apps.json while the sandbox is running, so mounting just that file would miss updates.
     std::fs::create_dir_all(config).ok()?;
     let mut registry = config.canonicalize().ok()?;
-    for name in ["ArtCraft", "mcp"] {
+    for name in ["Mirai", "mcp"] {
         registry.push(name);
         match std::fs::create_dir(&registry) {
             Ok(()) => {}

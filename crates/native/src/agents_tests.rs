@@ -98,7 +98,7 @@ fi
 fn flatpak_launches_read_the_live_registry_without_write_access() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("XDG config");
-    let dir = config.join("ArtCraft/mcp");
+    let dir = default_mcp_dir(&config);
     let args = flatpak_consent_args(&config, &dir, None).unwrap();
     let canonical = dir.canonicalize().unwrap();
     let path = canonical.to_str().unwrap();
@@ -116,7 +116,7 @@ fn flatpak_launches_read_the_live_registry_without_write_access() {
 fn flatpak_agent_args_preserve_ordinary_feature_overrides() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path();
-    let dir = config.join("ArtCraft/mcp");
+    let dir = default_mcp_dir(config);
     let models = craft_flags::AI_MODELS.id;
     let mcp = craft_flags::AI_MCP.id;
     let prefix = format!("--env={}=", craft_flags::ENV);
@@ -135,7 +135,7 @@ fn flatpak_agent_args_preserve_ordinary_feature_overrides() {
 fn flatpak_does_not_share_an_overridden_registry() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config");
-    let dir = temp.path().join("other/ArtCraft/mcp");
+    let dir = temp.path().join("other/Mirai/mcp");
     assert!(flatpak_consent_args(&config, &dir, None).is_none());
     assert!(flatpak_registry_args(&config, &dir, None).unwrap_err().contains(DIR_ENV));
     assert!(!dir.exists(), "the override is left alone");
@@ -143,10 +143,30 @@ fn flatpak_does_not_share_an_overridden_registry() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn flatpak_shares_the_default_mirai_registry_not_artcraft() {
+    // Regression: Mirai keeps agents in Mirai/mcp. Flatpak must accept that path; ArtCraft/mcp
+    // is upstream's default and is treated as an override here.
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let mirai = default_mcp_dir(&config);
+    let artcraft = config.join("ArtCraft").join("mcp");
+    assert_ne!(mirai, artcraft);
+
+    let args = flatpak_registry_args(&config, &mirai, None).unwrap();
+    let path = mirai.canonicalize().unwrap();
+    assert!(args.contains(&format!("--filesystem={}:ro", path.display())));
+    assert!(args.contains(&format!("--env={DIR_ENV}={}", path.display())));
+
+    assert_eq!(flatpak_registry_args(&config, &artcraft, None), Err(FLATPAK_REGISTRY_OVERRIDE));
+    assert!(!artcraft.exists(), "upstream's registry path is not created");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn flatpak_does_not_follow_symlinks_below_the_config_root() {
     use std::os::unix::fs::symlink;
 
-    for component in ["ArtCraft", "ArtCraft/mcp"] {
+    for component in ["Mirai", "Mirai/mcp"] {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
         let outside = temp.path().join("outside");
@@ -155,7 +175,7 @@ fn flatpak_does_not_follow_symlinks_below_the_config_root() {
         std::fs::create_dir(&outside).unwrap();
         symlink(&outside, &link).unwrap();
 
-        let result = flatpak_registry_args(&config, &config.join("ArtCraft/mcp"), None);
+        let result = flatpak_registry_args(&config, &default_mcp_dir(&config), None);
         assert_eq!(result, Err(FLATPAK_REGISTRY_SETUP_FAILED), "{component} points outside the registry");
         assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0, "the target is left alone");
     }
@@ -172,8 +192,8 @@ fn flatpak_can_share_the_registry_under_a_relocated_config_root() {
     std::fs::create_dir(&target).unwrap();
     symlink(&target, &config).unwrap();
 
-    let args = flatpak_consent_args(&config, &config.join("ArtCraft/mcp"), None).unwrap();
-    let registry = target.join("ArtCraft/mcp").canonicalize().unwrap();
+    let args = flatpak_consent_args(&config, &default_mcp_dir(&config), None).unwrap();
+    let registry = default_mcp_dir(&target).canonicalize().unwrap();
     assert!(args.contains(&format!("--filesystem={}:ro", registry.display())));
 }
 
