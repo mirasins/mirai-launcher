@@ -319,6 +319,12 @@ fn harness_full(
 /// Save a PNG under `ARTCRAFT_LAUNCHER_SNAPSHOTS` when that is set. `name` is a test-owned file
 /// stem (the test names and sizes make each one unique), never a path: a separator is rejected so
 /// no caller can write outside the evidence directory.
+/// The card order is locked by default, which hides every drag mark and Move row. Tests of
+/// reordering unlock it first, as the toolbar's lock does.
+fn unlock_card_order(h: &mut Harness<'_, Option<LauncherUi>>) {
+    h.state_mut().as_mut().unwrap().settings.card_order_unlocked = true;
+}
+
 fn snapshot(h: &mut Harness<'_, Option<LauncherUi>>, name: &str) {
     let Some(dir) = std::env::var_os("ARTCRAFT_LAUNCHER_SNAPSHOTS") else { return };
     assert!(
@@ -573,6 +579,143 @@ fn launcher_menu_on(machine: Machine, answer: Vec<Release>) -> VersionsHarness {
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Launcher version").click();
     h.run_steps(5);
     (h, sent, queue)
+}
+
+/// The suite with `latest` and `answer` as in [`versions_harness`], opened on PhotoCraft's details
+/// card with its compact version list expanded.
+fn details_version_list(latest: Option<Release>, answer: Vec<Release>) -> VersionsHarness {
+    let (mut h, sent, queue) = versions_harness(Machine::default(), latest, answer);
+    // The compact list is on the wide details page.
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.run_steps(8);
+    h.get_by_label("PhotoCraft details").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("PhotoCraft details").click();
+    h.run_steps(30);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Choose version").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Choose version").click();
+    h.run_steps(4);
+    (h, sent, queue)
+}
+
+/// What the last `Configure` said PhotoCraft follows: `Some(None)` is the latest release.
+fn configured_photocraft(sent: &Rc<RefCell<Vec<Command>>>) -> Option<Option<artcraft_launcher_core::protocol::VersionTrack>> {
+    sent.borrow().iter().rev().find_map(|c| match c {
+        Command::Configure(o) => Some(o.versions.get("photocraft").cloned()),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_details_version_list_installs_from_the_row_under_the_pointer() {
+    let (mut h, sent, _) = details_version_list(Some(signed_photocraft("0.5.0")), vec![signed_photocraft("0.5.0"), signed_photocraft("0.4.0")]);
+    assert!(h.query_all_by_role(egui::accesskit::Role::ListBox).next().is_some(), "the open list reads as a list box");
+    assert!(h.query_all_by_role_and_label(egui::accesskit::Role::Button, "0.5.0 (latest release)").next().is_some());
+    assert!(h.query_by_label("Install version 0.4.0").is_none(), "Install shows only on the row in use");
+    sent.borrow_mut().clear();
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "0.4.0").next().unwrap().hover();
+    h.run_steps(4);
+    h.get_by_label("Install version 0.4.0").click();
+    h.run_steps(4);
+    let asked = sent.borrow().iter().any(|c| matches!(c, Command::InstallChosen { app, tag, .. } if app == "photocraft" && tag.contains("0.4.0")));
+    assert!(asked, "Install on a row asks for that release by name: {:?}", sent.borrow());
+    assert!(matches!(configured_photocraft(&sent), Some(Some(_))), "and keeps that version chosen");
+}
+
+#[test]
+fn a_version_only_looked_at_in_the_details_card_comes_back_when_the_card_closes() {
+    let (mut h, sent, _) = details_version_list(Some(signed_photocraft("0.5.0")), vec![signed_photocraft("0.5.0"), signed_photocraft("0.4.0")]);
+    sent.borrow_mut().clear();
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "0.4.0").next().unwrap().click();
+    h.run_steps(4);
+    assert!(matches!(configured_photocraft(&sent), Some(Some(_))), "the row chooses its version");
+    assert!(!sent.borrow().iter().any(|c| matches!(c, Command::Install { .. } | Command::InstallChosen { .. })), "choosing does not install");
+    h.get_by_label("Close (Esc)").click();
+    h.run_steps(30);
+    assert_eq!(configured_photocraft(&sent), Some(None), "closing the card puts the latest release back");
+}
+
+/// PhotoCraft's details card on a machine that keeps 0.4.1 (installed) with automatic updates
+/// on, its version list open, and 0.5.0 published as the latest release.
+fn details_version_list_keeping_0_4_1() -> (VersionsHarness, artcraft_launcher_core::protocol::VersionTrack) {
+    let kept = signed_photocraft("0.4.1");
+    let pin = artcraft_launcher_core::protocol::VersionTrack::Pinned(kept.tag.clone());
+    let (mut h, sent, queue) = versions_harness(Machine::default(), Some(kept.clone()), vec![signed_photocraft("0.5.0"), kept]);
+    let settings = &mut h.state_mut().as_mut().unwrap().settings;
+    settings.auto_update = true;
+    settings.versions.insert("photocraft".into(), pin.clone());
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.run_steps(8);
+    h.get_by_label("PhotoCraft details").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("PhotoCraft details").click();
+    h.run_steps(30);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Choose version").click();
+    h.run_steps(4);
+    ((h, sent, queue), pin)
+}
+
+/// Whether anything sent installs PhotoCraft. Other apps may update on their own meanwhile.
+fn asks_to_install_photocraft(sent: &Rc<RefCell<Vec<Command>>>) -> bool {
+    sent.borrow().iter().any(|c| match c {
+        Command::Install { app } | Command::InstallChosen { app, .. } => app == "photocraft",
+        Command::InstallAll { apps } => apps.iter().any(|app| app == "photocraft"),
+        _ => false,
+    })
+}
+
+/// A version looked at in the card is not the update policy: with automatic updates on, the check
+/// it starts installs nothing, and the saved choice (what a quit would write) stays as it was.
+#[test]
+fn a_version_only_looked_at_is_not_installed_by_automatic_updates_or_saved() {
+    let ((mut h, sent, queue), pin) = details_version_list_keeping_0_4_1();
+    sent.borrow_mut().clear();
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "0.5.0 (latest release)").next().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(configured_photocraft(&sent), Some(None), "the backend checks the release looked at");
+    // The backend answers that check: the release on screen is now a newer one than the installed copy.
+    queue.borrow_mut().push(Event::Latest {
+        app: "photocraft".into(),
+        latest: LatestRelease::Found(signed_photocraft("0.5.0")),
+        from: Origin::GitHub,
+    });
+    h.run_steps(6);
+    assert!(!asks_to_install_photocraft(&sent), "a look is not an update to install unasked: {:?}", sent.borrow());
+    assert_eq!(h.state().as_ref().unwrap().settings.versions.get("photocraft"), Some(&pin), "the saved choice is untouched");
+    h.get_by_label("Close (Esc)").click();
+    h.run_steps(30);
+    assert_eq!(configured_photocraft(&sent), Some(Some(pin.clone())), "closing the card checks the kept version again");
+    assert_eq!(h.state().as_ref().unwrap().settings.versions.get("photocraft"), Some(&pin));
+    // Opened again, the card starts from the saved choice, not from the look.
+    h.get_by_label("PhotoCraft details").click();
+    h.run_steps(30);
+    assert_eq!(configured_photocraft(&sent), Some(Some(pin)), "reopening does not bring the look back");
+    assert!(!asks_to_install_photocraft(&sent));
+}
+
+/// Install on the version looked at is what makes it the choice.
+#[test]
+fn installing_the_version_looked_at_keeps_it_as_the_choice() {
+    let ((mut h, sent, _), pin) = details_version_list_keeping_0_4_1();
+    sent.borrow_mut().clear();
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "0.5.0 (latest release)").next().unwrap().hover();
+    h.run_steps(4);
+    assert_eq!(h.state().as_ref().unwrap().settings.versions.get("photocraft"), Some(&pin), "pointing at a row chooses nothing");
+    h.get_by_label("Install version 0.5.0").click();
+    h.run_steps(4);
+    assert!(sent.borrow().iter().any(|c| matches!(c, Command::InstallChosen { app, tag, .. } if app == "photocraft" && tag.contains("0.5.0"))));
+    assert_eq!(h.state().as_ref().unwrap().settings.versions.get("photocraft"), None, "the latest release is now the saved choice");
+    h.get_by_label("Close (Esc)").click();
+    h.run_steps(30);
+    assert_eq!(configured_photocraft(&sent), Some(None), "closing the card keeps an installed choice");
+}
+
+#[test]
+fn the_details_version_list_says_when_no_release_is_published() {
+    let (h, _, _) = details_version_list(None, vec![]);
+    h.get_by_label("No release published yet");
+    assert!(h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Latest release").next().is_some(), "the latest choice stays");
 }
 
 #[test]
@@ -1179,6 +1322,65 @@ fn use_default_removes_an_app_override_and_settings_can_reset_the_root() {
     h.get_by_label("Use default").click();
     h.run_steps(2);
     assert_eq!(h.state().as_ref().unwrap().settings.install_locations.root, None);
+}
+
+/// The folder field and Browse are one joined control: Browse starts after the field, not over
+/// its end, and so reaches the row's right edge, where "Use default" under it also ends.
+#[test]
+fn browse_joins_the_folder_field_without_covering_it() {
+    let (mut h, _sent) = folder_harness(Rc::new(RefCell::new(None)));
+    h.run_steps(8);
+    h.get_by_label("Install").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Install").click();
+    h.run_steps(3);
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Install folder").rect();
+    let browse = h.get_by_label("Browse…").rect();
+    let reset = h.get_by_label("Use default").rect();
+    assert!(browse.left() > field.right(), "Browse {browse:?} starts inside the field {field:?}");
+    assert!((browse.right() - reset.right()).abs() < 2.0, "Browse {browse:?} and Use default {reset:?} end apart");
+}
+
+/// Where the dialog is too narrow for the field and Browse side by side, Browse goes under the
+/// field, and neither runs past the other's right edge. The explanation under them wraps.
+#[test]
+fn browse_goes_under_the_folder_field_when_the_dialog_is_narrow() {
+    let (mut h, _sent) = folder_harness(Rc::new(RefCell::new(None)));
+    h.run_steps(8);
+    h.get_by_label("Install").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Install").click();
+    h.run_steps(3);
+    h.set_size(egui::vec2(240.0, 700.0));
+    h.run_steps(4);
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Install folder").rect();
+    // The narrow window's toolbar has a Browse of its own; the dialog's is drawn after it.
+    let browse = h.get_all_by_label("Browse…").last().unwrap().rect();
+    assert!(browse.top() >= field.bottom(), "Browse {browse:?} is not under the field {field:?}");
+    assert!(browse.right() <= field.right() + 13.0, "Browse {browse:?} runs past the field {field:?}");
+    // The explanation wraps in what "Use default" leaves, so the two do not share any space.
+    let note = h.get_by_label("Apps are placed inside this folder.").rect();
+    let reset = h.get_by_label("Use default").rect();
+    assert!(note.right() <= reset.left(), "the explanation {note:?} runs under Use default {reset:?}");
+}
+
+/// The field's painted box is wider than its text: a click on the box's edge still focuses it.
+#[test]
+fn a_click_on_the_folder_fields_edge_focuses_it() {
+    let (mut h, _sent) = folder_harness(Rc::new(RefCell::new(None)));
+    h.run_steps(8);
+    h.get_by_label("Install").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Install").click();
+    h.run_steps(3);
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Install folder").rect();
+    let edge = egui::pos2(field.left() - 6.0, field.center().y);
+    h.event(egui::Event::PointerMoved(edge));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Install folder").accesskit_node().is_focused());
 }
 
 /// The install-folder fields' default comes from the host, so a person sees the real folder a
@@ -2110,16 +2312,20 @@ fn grid_shows_every_status_and_installs_on_click() {
     h.get_by_label("Update to 0.5.0");
     h.get_by_label("Update to 0.6.0");
     // Installed cards show Current Version and their installed version numbers.
-    assert!(h.query_all_by_label("Current Version ·").count() >= 2);
-    h.get_by_label("0.4.1");
-    h.get_by_label("0.4.0");
-    h.get_by_label("0.3.0");
+    assert!(h.query_all_by_label_contains("Current Version · ").count() >= 2);
+    h.get_by_label("Current Version · 0.4.1");
+    h.get_by_label("Current Version · 0.4.0");
+    h.get_by_label("Current Version · 0.3.0");
+    // A card not yet installed names the version Install would fetch, the same way.
+    assert!(h.query_all_by_label_contains("Available Version · ").count() >= 1);
     // The window has no title bar of its own here (the web build, and the tests).
     assert!(h.query_by_label("Close").is_none());
     assert!(h.query_all_by_label("Upstream project").count() >= 1); // the footer's credit link
     assert_eq!(h.query_all_by_label_contains("Discord").count(), 0, "no ArtCraft community invite anywhere");
     assert!(h.query_all_by_label("Coming soon").count() >= 1);
     h.get_by_label_contains("48 MB of 131 MB");
+    h.get_by_label("Update all (2)").scroll_to_me();
+    h.run_steps(4);
     h.get_by_label("Update all (2)").click();
     h.run_steps(2);
     assert_update_commands(&sent, &["photocraft", "effectcraft"]);
@@ -2408,7 +2614,10 @@ fn pinning_an_app_keeps_it_on_top_until_unpinned() {
     h.state_mut().as_mut().unwrap().settings.reorder_pinned_to("photocraft", 3);
     h.run_steps(2);
     assert_eq!(&h.state().as_ref().unwrap().visible_ids_for_test()[..3], &["filmcraft", "wordcraft", "photocraft"]);
-    h.get_all_by_label_contains("Reorder").next().expect("pinned rows expose reorder handles");
+    assert!(h.query_all_by_label_contains("Reorder").next().is_none(), "a locked order shows no drag marks");
+    unlock_card_order(&mut h);
+    h.run_steps(2);
+    h.get_all_by_label_contains("Reorder").next().expect("unlocked, pinned rows expose reorder handles");
 }
 
 #[test]
@@ -2635,6 +2844,7 @@ fn grid_shows_pinned_section_header() {
     h.run_steps(6);
     assert!(h.query_by_label("Pinned").is_none());
     h.state_mut().as_mut().unwrap().settings.pin_app("photocraft");
+    unlock_card_order(&mut h);
     h.run_steps(4);
     h.get_by_label("Pinned");
     h.get_all_by_label_contains("Reorder PhotoCraft").next().expect("pinned card exposes a reorder handle");
@@ -2649,6 +2859,7 @@ fn a_pinned_table_row_keeps_its_buttons_in_line() {
     h.run_steps(6);
     // LightCraft and Mirai Words are both installed and up to date: each row offers Open.
     h.state_mut().as_mut().unwrap().settings.pin_app("lightcraft");
+    unlock_card_order(&mut h);
     h.run_steps(4);
     let grip = h.get_all_by_label_contains("Reorder LightCraft").next().expect("pinned row has a grip").rect();
     let open_in_row = |menu: egui::Rect| {
@@ -2670,6 +2881,7 @@ fn pin_drag_ignores_targets_clipped_by_the_scroll_viewport() {
         h.run_steps(6);
         let pins = vec!["photocraft".to_string(), "lightcraft".to_string(), "wordcraft".to_string()];
         h.state_mut().as_mut().unwrap().settings.pinned = pins.clone();
+        unlock_card_order(&mut h);
         h.run_steps(4);
         let grip = h.get_by_label("Reorder PhotoCraft").rect().center();
         let target = h.get_by_label("Mirai Words details").rect();
@@ -2701,6 +2913,7 @@ fn pin_drag_accepts_the_table_grip_column() {
     let (mut h, _) = harness(ViewMode::Table, egui::Theme::Dark, true);
     h.run_steps(6);
     h.state_mut().as_mut().unwrap().settings.pinned = vec!["photocraft".into(), "lightcraft".into(), "wordcraft".into()];
+    unlock_card_order(&mut h);
     h.run_steps(4);
     let from = h.get_by_label("Reorder PhotoCraft").rect().center();
     let target = h.get_by_label("Reorder Mirai Words").rect();
@@ -2726,6 +2939,7 @@ fn pin_drag_reorders_rows_in_the_wide_table() {
     h.set_size(egui::vec2(1300.0, 1200.0));
     h.run_steps(6);
     h.state_mut().as_mut().unwrap().settings.pinned = vec!["photocraft".into(), "lightcraft".into(), "wordcraft".into()];
+    unlock_card_order(&mut h);
     h.run_steps(4);
     let from = h.get_by_label("Reorder PhotoCraft").rect().center();
     let target = h.get_by_label("Reorder Mirai Words").rect();
@@ -2758,6 +2972,7 @@ fn pin_drag_in_the_wide_table_crosses_installed_and_not_installed() {
         h.run_steps(6);
         let pins: Vec<String> = pins.iter().map(|p| p.to_string()).collect();
         h.state_mut().as_mut().unwrap().settings.pinned = pins;
+        unlock_card_order(&mut h);
         h.run_steps(4);
         let start = h.get_by_label(&format!("Reorder {from}")).rect().center();
         let target = h.get_by_label(&format!("Reorder {onto}")).rect();
@@ -2993,49 +3208,57 @@ fn card_identity_leaves_room_for_the_byline_and_table_text_centres_on_the_icon()
 
 #[test]
 fn every_table_column_sorts_both_ways() {
+    use artcraft_launcher_ui_egui::settings::SortKey;
     let (mut h, _) = harness(ViewMode::Table, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1800.0, 1400.0));
     h.run_steps(6);
-    // The unified catalog table has a Version column (legacy Status/Latest headers are retired).
     assert!(h.query_by_label("Latest").is_none());
     assert!(h.query_by_label("Status").is_none());
-    assert_eq!(h.query_all_by_label("Installed").count(), 0);
-    assert_eq!(h.query_all_by_label("Not installed").count(), 0);
-    h.get_by_label("Version");
+    assert!(h.query_by_label("Installed").is_none());
+    assert!(h.query_by_label("Not installed").is_none());
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").is_none());
+    for (label, key) in [("App", SortKey::Name), ("Description", SortKey::Description), ("Publisher", SortKey::Publisher)] {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label).click();
+        h.run_steps(4);
+        let ids = h.state().as_ref().unwrap().visible_ids_for_test();
+        let mut expected = SUITE.iter().filter(|a| ids.contains(&a.id)).collect::<Vec<_>>();
+        let value = |app: &artcraft_launcher_core::CraftApp| match key {
+            SortKey::Name => app.name,
+            SortKey::Description => app.tagline,
+            SortKey::Publisher => app.publisher,
+            _ => unreachable!(),
+        };
+        expected.sort_by_key(|a| value(a));
+        assert_eq!(ids, expected.iter().map(|a| a.id).collect::<Vec<_>>(), "{label}: ascending rows");
+        assert_eq!(h.get_by_label(label).value().as_deref(), Some("Ascending"));
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        expected = SUITE.iter().filter(|a| ids.contains(&a.id)).collect();
+        expected.sort_by_key(|a| std::cmp::Reverse(value(a)));
+        assert_eq!(
+            h.state().as_ref().unwrap().visible_ids_for_test(),
+            expected.iter().map(|a| a.id).collect::<Vec<_>>(),
+            "{label}: keyboard reverses rows"
+        );
+        assert_eq!(h.get_by_label(label).value().as_deref(), Some("Descending"));
+    }
+    h.get_by_label("Version").click();
+    h.run_steps(4);
+    assert_eq!(&h.state().as_ref().unwrap().visible_ids_for_test()[..4], ["effectcraft", "photocraft", "lightcraft", "wordcraft"]);
+    h.get_by_label("Version").click();
+    h.run_steps(4);
+    assert_eq!(&h.state().as_ref().unwrap().visible_ids_for_test()[..4], ["wordcraft", "lightcraft", "photocraft", "effectcraft"]);
     h.get_by_label("0.4.0");
     h.get_by_label("0.3.0");
     h.get_by_label("0.4.1 → 0.5.0");
     h.get_by_label("0.5.0 → 0.6.0");
-    snapshot(&mut h, "table-sorted-status");
-    // Name (A–Z) then Name (Z–A) reorders the entire unified list.
-    let available = |h: &Harness<'_, Option<LauncherUi>>| {
-        let split = h.get_by_label("App").rect().bottom();
-        let names: Vec<&str> = SUITE.iter().map(|a| a.name).collect();
-        let mut found: Vec<(f32, String)> = h
-            .query_all(egui_kittest::kittest::by())
-            .filter_map(|n| {
-                let node = n.accesskit_node();
-                let label = node.label().or_else(|| node.value())?;
-                (n.rect().top() > split && names.contains(&label.as_str())).then(|| (n.rect().top(), label))
-            })
-            .collect();
-        found.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut out: Vec<String> = found.into_iter().map(|(_, l)| l).collect();
-        out.dedup();
-        out
-    };
-    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").click();
-    h.run_steps(3);
-    h.get_by_label("Name (A–Z)").click();
+    h.state_mut().as_mut().unwrap().settings.pin_app("vectorcraft");
     h.run_steps(4);
-    let asc = available(&h);
-    assert!(asc.len() >= 2 && asc.windows(2).all(|w| w[0] <= w[1]), "{asc:?}");
-    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Name (A–Z), Sort").click();
-    h.run_steps(3);
-    h.get_by_label("Name (Z–A)").click();
+    h.get_by_label("Version").click();
     h.run_steps(4);
-    let desc = available(&h);
-    assert!(desc.len() >= 2 && desc.windows(2).all(|w| w[0] >= w[1]), "{desc:?}");
-    assert_ne!(asc.first(), desc.first(), "{asc:?} vs {desc:?}");
+    assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test()[0], "vectorcraft", "pins retain their own order above sorted rows");
 }
 
 /// The first close to the tray is explained once, by a system notification (#45, #215).
@@ -3885,6 +4108,7 @@ fn the_details_drawer_keeps_the_caption_buttons_accessible() {
     h.run_steps(8);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
+    open_gallery(&mut h);
     for (label, command) in [
         ("Minimize", egui::ViewportCommand::Minimized(true)),
         ("Maximize", egui::ViewportCommand::Maximized(true)),
@@ -3893,7 +4117,7 @@ fn the_details_drawer_keeps_the_caption_buttons_accessible() {
         let spot = h.get_by_label(label).rect().center();
         let asked = click_at(&mut h, spot);
         assert!(asked.contains(&command), "{label} did not reach the launcher window: {asked:?}");
-        h.get_by_label("Enlarge picture");
+        h.get_by_label(LEAD_PICTURE);
     }
 }
 
@@ -3904,7 +4128,8 @@ fn the_enlarged_pictures_close_closes_the_picture_not_the_window() {
     h.run_steps(8);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
-    h.get_by_label("Enlarge picture").click();
+    open_gallery(&mut h);
+    h.get_by_label(LEAD_PICTURE).click();
     h.run_steps(4);
     let picture = h.query_all_by_label("Close (Esc)").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
     let window = h.get_by_label("Close").rect();
@@ -3915,7 +4140,7 @@ fn the_enlarged_pictures_close_closes_the_picture_not_the_window() {
     assert!(!asked.contains(&egui::ViewportCommand::Close), "the click reached the window's Close: {asked:?}");
     h.run_steps(4);
     assert_eq!(h.query_all_by_label("Close (Esc)").count(), 1, "the enlarged picture is still open");
-    assert!(h.query_by_label("Enlarge picture").is_some(), "the drawer remains open after closing the enlarged picture");
+    assert!(h.query_by_label(LEAD_PICTURE).is_some(), "the drawer remains open after closing the enlarged picture");
 }
 
 #[test]
@@ -3926,7 +4151,8 @@ fn settings_opens_over_the_drawer_and_receives_input_after_enlarging_a_picture()
     h.run_steps(8);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
-    h.get_by_label("Enlarge picture").click();
+    open_gallery(&mut h);
+    h.get_by_label(LEAD_PICTURE).click();
     h.run_steps(4);
     assert_eq!(h.query_all_by_label("Close (Esc)").count(), 2, "the enlarged picture is open");
 
@@ -3947,7 +4173,7 @@ fn settings_opens_over_the_drawer_and_receives_input_after_enlarging_a_picture()
     let done = h.get_by_label("Done").rect().center();
     click_at(&mut h, done);
     assert!(h.query_by_label("Done").is_none(), "the mouse can activate a control inside Settings");
-    h.get_by_label("Enlarge picture");
+    h.get_by_label(LEAD_PICTURE);
     assert_eq!(h.query_all_by_label("Close (Esc)").count(), 1, "the enlarged picture must stay dismissed");
 }
 
@@ -4118,6 +4344,7 @@ fn details_drawer_hides_reorder_grip_for_pinned_apps() {
     let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
     h.run_steps(6);
     h.state_mut().as_mut().unwrap().settings.pin_app("photocraft");
+    unlock_card_order(&mut h);
     h.run_steps(4);
     h.get_all_by_label_contains("Reorder PhotoCraft").next().expect("grid card still has a reorder grip");
     h.get_by_label("PhotoCraft details").click();
@@ -4159,21 +4386,26 @@ fn clicking_a_card_opens_its_details_drawer() {
     );
     snapshot(&mut h, "details-dark");
     h.get_all_by_label_contains("The image editor you already know how to use").last().unwrap();
-    h.get_by_label_contains("Curves and type layers · 1/4");
     // The links the page offers as buttons of their own.
     h.get_by_label("Website ↗");
     h.get_by_label("GitHub ↗");
     h.get_by_label("Releases ↗");
     assert_eq!(h.query_all_by_label("What's Changed").count(), 1, "the release heading is shown once");
     h.get_by_role_and_label(egui::accesskit::Role::Image, "Windows");
-    // The picture arrows wrap around, and the thumbnails jump.
+    // The pictures are on the Gallery tab; enlarged, the picture arrows wrap around.
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Dialog, "Enlarge picture: PhotoCraft").is_none());
+    open_gallery(&mut h);
+    h.get_by_label(LEAD_PICTURE).click();
+    h.run_steps(3);
+    h.get_by_label_contains("Curves and type layers · 1/4");
     h.get_by_label("Previous picture (←)").click();
     h.run_steps(3);
     h.get_by_label_contains("Selections and masked adjustments · 4/4");
-    assert!(h.query_by_role_and_label(egui::accesskit::Role::Dialog, "Enlarge picture: PhotoCraft").is_none());
     h.get_by_label("Next picture (→)").click();
     h.run_steps(3);
     h.get_by_label_contains("Curves and type layers · 1/4");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
     assert!(h.query_by_role_and_label(egui::accesskit::Role::Dialog, "Enlarge picture: PhotoCraft").is_none());
     // Esc closes it and the page is gone once it has slid out.
     h.key_press(egui::Key::Escape);
@@ -4215,7 +4447,7 @@ fn the_details_header_and_scrollbar_stay_inside_the_drawer_after_resize() {
             })
             .expect("the drawer has a frame");
         assert!(frame.contains_rect(close));
-        assert!(frame.width() <= 961.0 && frame.height() <= 713.0, "{frame:?}");
+        assert!(frame.width() <= 1121.0 && frame.height() <= 801.0, "{frame:?}");
         let dialog = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "App details: PhotoCraft");
         let scrollbar = dialog
             .query_all_by_role(egui::accesskit::Role::ScrollBar)
@@ -4268,17 +4500,41 @@ fn the_card_menu_rows_touch_and_its_rules_run_full_width() {
 }
 
 #[test]
-fn the_wide_sort_sits_beside_the_origin_tabs_in_both_views() {
+fn card_sort_sits_beside_the_origin_tabs_and_table_sort_is_in_the_headers() {
     for view in [ViewMode::Grid, ViewMode::Table] {
         let (mut h, _) = harness(view, egui::Theme::Dark, true);
         h.set_size(egui::vec2(1600.0, 900.0));
         h.run_steps(8);
         let community = h.get_by_label("Community").rect();
         let sorts: Vec<egui::Rect> = h.query_all_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").map(|n| n.rect()).collect();
+        if view == ViewMode::Table {
+            assert!(sorts.is_empty(), "table sorting is in its headers");
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "App");
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Version");
+            continue;
+        }
         assert_eq!(sorts.len(), 1, "{view:?}: one sort control");
         let sort = sorts[0];
         assert!((sort.center().y - community.center().y).abs() < 2.0, "{view:?}: sort shares the tabs' row: {sort:?} vs {community:?}");
         assert!(sort.left() >= community.right(), "{view:?}: sort follows the tabs");
+    }
+}
+
+#[test]
+fn a_wide_toolbar_with_hidden_apps_has_only_one_sort_and_update_all() {
+    for view in [ViewMode::Grid, ViewMode::Table] {
+        let (mut h, _) = harness(view, egui::Theme::Dark, true);
+        h.set_size(egui::vec2(1220.0, 900.0));
+        h.run_steps(8);
+        h.state_mut().as_mut().unwrap().settings.hidden.insert("deckcraft".into());
+        h.run_steps(4);
+        h.get_by_label("Hidden Apps 1");
+        assert_eq!(
+            h.query_all_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").count(),
+            usize::from(view == ViewMode::Grid),
+            "{view:?}: the table uses headers"
+        );
+        assert_eq!(h.query_all_by_label("Update all (2)").count(), 1, "{view:?}: one update all button");
     }
 }
 
@@ -4323,7 +4579,7 @@ fn the_narrow_catalog_table_scrolls_sideways_under_its_fixed_toolbar() {
     let (mut h, _) = harness(ViewMode::Table, egui::Theme::Dark, true);
     h.set_size(egui::vec2(560.0, 900.0));
     h.run_steps(8);
-    let status = h.get_by_role_and_label(egui::accesskit::Role::Label, "Version").rect();
+    let status = h.get_by_role_and_label(egui::accesskit::Role::Button, "Version").rect();
     let refresh = h.get_by_label("Check for updates").rect();
     h.event(egui::Event::PointerMoved(egui::pos2(300.0, 400.0)));
     h.event(egui::Event::MouseWheel {
@@ -4334,7 +4590,7 @@ fn the_narrow_catalog_table_scrolls_sideways_under_its_fixed_toolbar() {
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(30);
-    let moved = h.get_by_role_and_label(egui::accesskit::Role::Label, "Version").rect();
+    let moved = h.get_by_role_and_label(egui::accesskit::Role::Button, "Version").rect();
     assert!(moved.left() < status.left() - 20.0, "the table follows the horizontal scroll: {status:?} -> {moved:?}");
     assert_eq!(h.get_by_label("Check for updates").rect(), refresh, "the toolbar stays fixed");
 }
@@ -4359,7 +4615,7 @@ fn the_details_scroll_bar_runs_down_the_card_edge_from_its_top() {
 #[test]
 /// The wide details card follows Jeremy's mockup (03/12): the close button alone at the top, plain
 /// Open and Update buttons, the website, source and support links in a footer bar under the page,
-/// and the pin and ⋯ menu moved to the Manage tab so they stay reachable.
+/// and pinning and hiding moved to the Manage tab so they stay reachable.
 fn the_wide_details_card_keeps_its_header_plain_and_its_links_in_a_footer() {
     let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
     h.set_size(egui::vec2(1600.0, 1000.0));
@@ -4383,8 +4639,9 @@ fn the_wide_details_card_keeps_its_header_plain_and_its_links_in_a_footer() {
     dialog.get_by_label("Manage").click();
     h.run_steps(6);
     let dialog = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "App details: PhotoCraft");
-    dialog.get_by_label("Pin PhotoCraft to top");
-    dialog.get_by_label("More actions for PhotoCraft");
+    // As buttons among the tab's Actions, not the header's pin and ⋯ (Manage tab rebuild, 05/12).
+    dialog.get_by_role_and_label(egui::accesskit::Role::Button, "Pin to top");
+    dialog.get_by_role_and_label(egui::accesskit::Role::Button, "Hide App");
     // A pinned version says what that means, and Release history opens the notes.
     assert!(h.query_by_label_contains("keeps it pinned").is_none());
     h.state_mut()
@@ -4491,7 +4748,18 @@ fn the_details_header_crossfade_has_only_one_active_update_button() {
     let over_header = egui::pos2(frame.center().x, frame.top() + 60.0);
     h.hover_at(over_header);
     h.run_steps(2);
-    for early in [true, false] {
+    // The header's own button scrolls away with the page; the bar's stays where the bar is.
+    let update_y = |h: &Harness<'static, Option<LauncherUi>>| {
+        let dialog = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "App details: PhotoCraft");
+        let active: Vec<_> = dialog
+            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Update to 0.5.0")
+            .filter(|node| !node.accesskit_node().is_disabled())
+            .collect();
+        assert_eq!(active.len(), 1, "one actionable Update while the header crossfades");
+        active[0].rect().center().y
+    };
+    let at_rest = update_y(&h);
+    for (early, scrolled) in [(true, 24.0), (false, 48.0)] {
         // Stop in the middle of the scroll-driven crossfade: 24 px then 48 px of the 80 px
         // transition. Neither endpoint is reached, so both visual headers are painted.
         h.event(egui::Event::MouseWheel {
@@ -4502,14 +4770,9 @@ fn the_details_header_crossfade_has_only_one_active_update_button() {
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(60);
-        let dialog = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "App details: PhotoCraft");
-        let active: Vec<_> = dialog
-            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Update to 0.5.0")
-            .filter(|node| !node.accesskit_node().is_disabled())
-            .collect();
-        assert_eq!(active.len(), 1, "one actionable Update while the header crossfades");
-        let y = active[0].rect().center().y - frame.top();
-        assert_eq!(y > 80.0, early, "the dominant header owns the action: {y}");
+        let y = update_y(&h);
+        let with_the_page = (y - (at_rest - scrolled)).abs() < 2.0;
+        assert_eq!(with_the_page, early, "the dominant header owns the action: {y} from {at_rest} after {scrolled}");
     }
 }
 
@@ -4572,18 +4835,13 @@ fn the_wide_details_bar_folds_to_one_row_of_plain_buttons() {
     assert!(sent.borrow().iter().any(|c| matches!(c, Command::Pause { app } if app == "photocraft")), "Pause pauses the download");
 }
 
-#[test]
-fn a_wide_toolbar_with_hidden_apps_has_only_one_sort_and_update_all() {
-    for view in [ViewMode::Grid, ViewMode::Table] {
-        let (mut h, _) = harness(view, egui::Theme::Dark, true);
-        h.set_size(egui::vec2(1220.0, 900.0));
-        h.run_steps(8);
-        h.state_mut().as_mut().unwrap().settings.hidden.insert("deckcraft".into());
-        h.run_steps(4);
-        h.get_by_label("Hidden Apps 1");
-        assert_eq!(h.query_all_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").count(), 1, "{view:?}: one sort control");
-        assert_eq!(h.query_all_by_label("Update all (2)").count(), 1, "{view:?}: one update all button");
-    }
+/// The first tile of PhotoCraft's Gallery tab, by its accessible name.
+const LEAD_PICTURE: &str = "Enlarge picture: Curves and type layers";
+
+/// Shows the open details card's Gallery tab, where the app's pictures are.
+fn open_gallery(h: &mut Harness<'static, Option<LauncherUi>>) {
+    h.get_by_label("Gallery").click();
+    h.run_steps(4);
 }
 
 fn fetches(sent: &Rc<RefCell<Vec<Command>>>, app: &str) -> usize {
@@ -4597,15 +4855,17 @@ fn opening_a_page_asks_for_its_pictures_once_and_only_while_it_lacks_some() {
     assert_eq!(fetches(&sent, "photocraft"), 0, "nothing is fetched before a page is opened");
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
+    open_gallery(&mut h);
     assert_eq!(fetches(&sent, "photocraft"), 1);
-    h.get_by_label("Enlarge picture");
+    h.get_by_label(LEAD_PICTURE);
     // Closed and opened again: the pictures are in hand, so nothing is asked.
     h.key_press(egui::Key::Escape);
     h.run_steps(10);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
+    open_gallery(&mut h);
     assert_eq!(fetches(&sent, "photocraft"), 1);
-    h.get_by_label("Enlarge picture");
+    h.get_by_label(LEAD_PICTURE);
     // Another page asks for its own, and a page without pictures asks for nothing.
     h.key_press(egui::Key::Escape);
     h.run_steps(10);
@@ -4630,20 +4890,18 @@ fn a_frame_stands_in_for_the_pictures_until_they_arrive() {
     h.run_steps(8);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
+    // The rest of the page is there while the pictures are on their way.
+    h.get_all_by_label_contains("The image editor you already know how to use").last().unwrap();
+    open_gallery(&mut h);
     snapshot(&mut h, "details-loading-dark");
     h.get_by_label("Loading pictures…");
-    assert!(h.query_by_label("Enlarge picture").is_none(), "there is nothing to enlarge yet");
-    // The rest of the page is there, and the arrows work on the frames.
-    h.get_all_by_label_contains("The image editor you already know how to use").last().unwrap();
-    h.get_by_label("Next picture (→)").click();
-    h.run_steps(3);
-    h.get_by_label_contains("Levels with a live histogram · 2/4");
+    assert!(h.query_by_label(LEAD_PICTURE).is_none(), "there is nothing to enlarge yet");
     // Asking again meanwhile is not done: the answer is on its way.
     assert_eq!(fetches(&sent, "photocraft"), 1);
     pictures.set(Pictures::Online);
     h.run_steps(6);
     assert!(h.query_by_label("Loading pictures…").is_none());
-    h.get_by_label("Enlarge picture");
+    h.get_by_label(LEAD_PICTURE);
 }
 
 #[test]
@@ -4653,19 +4911,22 @@ fn offline_the_frame_says_so_and_opening_the_page_again_retries() {
     h.run_steps(8);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
+    h.get_all_by_label_contains("The image editor you already know how to use").last().unwrap();
+    open_gallery(&mut h);
     snapshot(&mut h, "details-offline-light");
     h.get_by_label("Pictures couldn't be loaded. Reopen this page to try again.");
     assert!(h.query_by_label("Loading pictures…").is_none());
-    assert!(h.query_by_label("Enlarge picture").is_none());
-    h.get_all_by_label_contains("The image editor you already know how to use").last().unwrap();
+    assert!(h.query_by_label(LEAD_PICTURE).is_none());
     // Back online: the page is closed and opened again, which asks again.
     pictures.set(Pictures::Online);
     h.key_press(egui::Key::Escape);
     h.run_steps(10);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
+    h.get_all_by_label_contains("The image editor you already know how to use").last().unwrap();
+    open_gallery(&mut h);
     assert_eq!(fetches(&sent, "photocraft"), 2);
-    h.get_by_label("Enlarge picture");
+    h.get_by_label(LEAD_PICTURE);
     assert!(h.query_by_label("Pictures couldn't be loaded. Reopen this page to try again.").is_none());
 }
 
@@ -4676,13 +4937,14 @@ fn the_enlarged_view_shows_a_frame_for_a_picture_still_missing() {
     h.run_steps(8);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
-    h.get_by_label("Enlarge picture").click();
+    open_gallery(&mut h);
+    h.get_by_label(LEAD_PICTURE).click();
     h.run_steps(3);
     // The second picture is missing: flipping to it keeps the view open, with a frame; the others still show.
     h.key_press(egui::Key::ArrowRight);
     h.run_steps(3);
-    // Once in the drawer behind (it shows the same picture) and once in the enlarged view.
-    assert_eq!(h.query_all_by_label("Pictures couldn't be loaded. Reopen this page to try again.").count(), 2);
+    // Only the enlarged view says so: in the Gallery behind, a small tile has no room for the words.
+    assert_eq!(h.query_all_by_label("Pictures couldn't be loaded. Reopen this page to try again.").count(), 1);
     assert_eq!(h.query_all_by_label("Close (Esc)").count(), 2, "the enlarged view is still open");
     h.key_press(egui::Key::ArrowRight);
     h.run_steps(3);
@@ -4701,7 +4963,7 @@ fn a_page_without_pictures_has_no_gallery() {
     snapshot(&mut h, "details-no-pictures-dark");
     h.get_all_by_label_contains("The open-source PDF workbench.").last().unwrap();
     h.get_by_label_contains("Search as you type");
-    assert!(h.query_by_label("Enlarge picture").is_none());
+    assert!(h.query_by_label("Gallery").is_none(), "no pictures, so no Gallery tab");
     assert!(h.query_by_label("Next picture (→)").is_none());
 }
 
@@ -4775,15 +5037,16 @@ fn release_fact_cards_fill_the_row_even_without_a_release_date() {
             .min_by(|a, b| a.area().total_cmp(&b.area()))
             .expect("the fact has an outline")
     };
+    // The facts share a column beside the story, two to a row; with no date there are three, and
+    // the odd one takes its whole row instead of leaving half of it empty.
     let [version, download, platforms] = ["Version", "Download", "Platforms"].map(card_for);
-    assert!(version.right() < download.left() && download.right() < platforms.left());
-    for card in [version, download] {
-        assert!((card.width() - platforms.width()).abs() < 1.0);
-        assert!((card.bottom() - platforms.bottom()).abs() < 1.0);
-    }
-    let download_gap = download.left() - version.right();
-    let last_feature = card_for("Serious color");
-    assert!((platforms.right() - last_feature.right()).abs() < download_gap, "the release facts should fill the drawer width");
+    assert!(version.right() < download.left(), "two facts to a row: {version:?} {download:?}");
+    assert!((version.width() - download.width()).abs() < 1.0 && (version.bottom() - download.bottom()).abs() < 1.0);
+    assert!(platforms.top() >= version.bottom(), "the third fact starts a new row: {platforms:?}");
+    assert!(
+        (platforms.left() - version.left()).abs() < 1.0 && (platforms.right() - download.right()).abs() < 1.0,
+        "the release facts should fill their row: {platforms:?} under {version:?} {download:?}"
+    );
 }
 
 #[test]
@@ -4794,9 +5057,10 @@ fn the_lead_picture_can_be_enlarged() {
     h.run_steps(8);
     h.get_by_label("PhotoCraft details").click();
     h.run_steps(10);
+    open_gallery(&mut h);
     // The drawer has one "Close (Esc)"; the enlarged view adds its own.
     assert_eq!(h.query_all_by_label("Close (Esc)").count(), 1);
-    h.get_by_label("Enlarge picture").click();
+    h.get_by_label(LEAD_PICTURE).click();
     h.run_steps(4);
     h.check_accessibility();
     snapshot(&mut h, "details-zoom-dark");
@@ -4809,7 +5073,7 @@ fn the_lead_picture_can_be_enlarged() {
     h.key_press(egui::Key::Escape);
     h.run_steps(4);
     assert_eq!(h.query_all_by_label("Close (Esc)").count(), 1);
-    h.get_all_by_label_contains("The image editor you already know how to use").last().unwrap();
+    h.get_by_label(LEAD_PICTURE);
     h.key_press(egui::Key::Escape);
     h.run_steps(10);
     // The long headline belongs to the details sheet.
@@ -4848,10 +5112,11 @@ fn every_page_opens_and_pages_through_its_pictures() {
                 h.run_steps(1);
             }
         }
-        // The picture can be enlarged exactly when the page has one.
-        assert_eq!(h.query_by_label("Enlarge picture").is_some(), !d.shots.is_empty(), "{}", d.id);
+        // The page has a Gallery tab exactly when it has a picture, and its first tile enlarges.
+        assert_eq!(h.query_by_label("Gallery").is_some(), !d.shots.is_empty(), "{}", d.id);
         if !d.shots.is_empty() {
-            h.get_by_label("Enlarge picture").click();
+            open_gallery(&mut h);
+            h.get_by_label(&format!("Enlarge picture: {}", d.shots[0].caption)).click();
             h.run_steps(3);
             for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft] {
                 for _ in 0..presses {
@@ -4859,8 +5124,8 @@ fn every_page_opens_and_pages_through_its_pictures() {
                     h.run_steps(1);
                 }
             }
-            // A full lap in each direction brings it back to the first picture. Its caption is in the drawer
-            // and in the enlarged view, and has a counter only when there are several pictures.
+            // A full lap in each direction brings it back to the first picture. Its caption is in the
+            // enlarged view, and has a counter only when there are several pictures.
             let first = &d.shots[0];
             let caption = if d.shots.len() > 1 { format!("{} · 1/{}", first.caption, d.shots.len()) } else { first.caption.to_string() };
             assert!(h.query_all_by_label_contains(&caption).count() >= 1, "{}: {caption}", d.id);
@@ -4885,7 +5150,8 @@ fn the_drawer_and_the_enlarged_picture_survive_any_window_size() {
     let sizes = [(1180.0, 900.0), (720.0, 500.0), (480.0, 320.0), (320.0, 200.0), (120.0, 90.0), (40.0, 30.0), (4000.0, 2400.0)];
     for zoom in [false, true] {
         if zoom {
-            h.get_by_label("Enlarge picture").click();
+            open_gallery(&mut h);
+            h.get_by_label(LEAD_PICTURE).click();
             h.run_steps(3);
         }
         for (w, ht) in sizes {
@@ -5709,15 +5975,19 @@ fn the_sort_offers_name_both_ways_recently_updated_and_frequently_used() {
 #[test]
 /// The Sort button names the visible order before "Sort", with the order also as its value. "Not installed" and
 /// "Installed" put that group first, in one list with no section headings, in the grid and the
-/// wide table alike (Jeremy, 03/12).
+/// table alike. Only card views show the Sort picker; saved table orders still apply.
 fn the_sort_puts_either_group_first_in_one_list() {
     use artcraft_launcher_ui_egui::settings::SortKey;
     for view in [ViewMode::Grid, ViewMode::Table] {
         let (mut h, _) = harness(view, egui::Theme::Dark, true);
         h.set_size(egui::vec2(1600.0, 1400.0));
         h.run_steps(6);
-        let sort = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort");
-        assert_eq!(sort.value().as_deref(), Some("Installed"), "{view:?}: the order is the value, Installed until one is chosen");
+        if view == ViewMode::Grid {
+            let sort = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort");
+            assert_eq!(sort.value().as_deref(), Some("Installed"), "{view:?}: the order is the value, Installed until one is chosen");
+        } else {
+            assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").is_none());
+        }
         let ui = h.state().as_ref().unwrap();
         let first = ui.visible_ids_for_test()[0];
         assert!(ui.is_installed_for_test(first), "{view:?}: and the list follows it: {first}");
@@ -5734,22 +6004,27 @@ fn the_sort_puts_either_group_first_in_one_list() {
             let switch = installed.windows(2).filter(|w| w[0] != w[1]).count();
             assert_eq!(switch, 1, "{view:?}: one group, then the other: {ids:?}");
             assert_eq!(installed[0], !not_first, "{view:?}: the chosen group leads: {ids:?}");
-            let order = if not_first { "Not installed" } else { "Installed" };
-            let name = format!("{order}, Sort");
-            let value = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, &name).value();
-            assert_eq!(value.as_deref(), Some(order));
+            if view == ViewMode::Grid {
+                let order = if not_first { "Not installed" } else { "Installed" };
+                let name = format!("{order}, Sort");
+                let value = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, &name).value();
+                assert_eq!(value.as_deref(), Some(order));
+            }
         }
     }
 }
 
 #[test]
-fn the_wide_sort_picker_preserves_narrow_table_orders() {
+fn resizing_the_table_preserves_its_saved_sort_order() {
     use artcraft_launcher_ui_egui::settings::SortKey;
     let (mut h, _) = harness(ViewMode::Table, egui::Theme::Dark, true);
-    for (key, descending, label) in [
-        (SortKey::Status, false, "Status (Ascending)"),
-        (SortKey::Status, true, "Status (Descending)"),
-        (SortKey::Released, false, "Released (Ascending)"),
+    for (key, descending) in [
+        (SortKey::Status, false),
+        (SortKey::Status, true),
+        (SortKey::Released, false),
+        (SortKey::Description, false),
+        (SortKey::Publisher, true),
+        (SortKey::Installed, true),
     ] {
         h.set_size(egui::vec2(1100.0, 1000.0));
         h.run_steps(4);
@@ -5760,10 +6035,16 @@ fn the_wide_sort_picker_preserves_narrow_table_orders() {
         let order = h.state().as_ref().unwrap().visible_ids_for_test();
         h.set_size(egui::vec2(1600.0, 1000.0));
         h.run_steps(4);
-        let name = format!("{label}, Sort");
-        let sort = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, &name);
-        assert_eq!(sort.value().as_deref(), Some(label));
-        assert!(painted_text_in(&h, sort.rect(), label));
+        let settings = &h.state().as_ref().unwrap().settings;
+        assert_eq!((settings.sort, settings.sort_descending), (key, descending));
+        if let Some(label) = match key {
+            SortKey::Description => Some("Description"),
+            SortKey::Publisher => Some("Publisher"),
+            SortKey::Installed => Some("Version"),
+            _ => None,
+        } {
+            assert_eq!(h.get_by_label(label).value().as_deref(), Some(if descending { "Descending" } else { "Ascending" }));
+        }
         assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), order);
     }
 }
@@ -6690,7 +6971,7 @@ fn feature_flags_enable_extensions_ai_connections_and_themecraft_sync() {
     h.run_steps(4);
     h.get_by_label("Nightly").click();
     h.run_steps(4);
-    h.get_by_label("Developer Builds");
+    h.get_by_label("Nightly settings"); // The Nightly page has no title; its toolbar marks it.
     // Wide Settings shows AI agents, AI connections, Extensions, and the Theme dropdown in Appearance.
     h.get_by_label("Settings").click();
     h.run_steps(6);
@@ -6706,7 +6987,7 @@ fn feature_flags_enable_extensions_ai_connections_and_themecraft_sync() {
     h.get_by_label("Open Extensions").click();
     h.run_steps(4);
     assert_eq!(h.state().as_ref().unwrap().page(), artcraft_launcher_ui_egui::Page::Extensions);
-    assert!(h.query_by_label("Developer Builds").is_none(), "the Nightly page must no longer be active");
+    assert!(h.query_by_label("Nightly settings").is_none(), "the Nightly page must no longer be active");
 }
 
 #[test]
@@ -6864,7 +7145,7 @@ fn font_filter_dropdown_picks_a_source_inside_the_filters_popover() {
     h.get_by_label("Favourites · Example Remote");
 }
 
-/// The toolbar is pinned over the top of the catalog's scroll area (item 8). At scroll 0 the
+/// The toolbar is the first thing in the catalog's scroll area (item 8). At scroll 0 the
 /// first row (the cards, or the table's header band) must start below the toolbar and clear of the
 /// clip that hides scrolled content under it, so its top border is never cut. A row lying exactly
 /// on that clip edge lost its border to pixel rounding at fractional scales (Jeremy, 03/12: "the
@@ -6972,7 +7253,7 @@ fn search_keeps_keyboard_focus_when_resized_between_header_and_body() {
 }
 
 #[test]
-fn hidden_installed_apps_keep_the_sort_picker_in_grid_and_table() {
+fn hidden_installed_apps_can_be_sorted_in_grid_and_table() {
     use artcraft_launcher_ui_egui::settings::{Filter, SortKey};
     for view in [ViewMode::Grid, ViewMode::Table] {
         let (mut h, sent) = harness(view, egui::Theme::Dark, true);
@@ -6982,14 +7263,20 @@ fn hidden_installed_apps_keep_the_sort_picker_in_grid_and_table() {
         settings.hidden.insert("wordcraft".into());
         settings.filter = Filter::Hidden;
         h.run_steps(4);
-        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").click();
-        h.run_steps(3);
-        h.get_by_label("Frequently used").click();
-        h.run_steps(3);
-        assert_eq!(h.state().as_ref().unwrap().settings.sort, SortKey::Frequent);
-        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Frequently used, Sort").click();
-        h.run_steps(3);
-        h.get_by_label("Name (Z–A)").click();
+        if view == ViewMode::Grid {
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").click();
+            h.run_steps(3);
+            h.get_by_label("Frequently used").click();
+            h.run_steps(3);
+            assert_eq!(h.state().as_ref().unwrap().settings.sort, SortKey::Frequent);
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Frequently used, Sort").click();
+            h.run_steps(3);
+            h.get_by_label("Name (Z–A)").click();
+        } else {
+            h.get_by_label("App").click();
+            h.run_steps(3);
+            h.get_by_label("App").click();
+        }
         h.run_steps(4);
         assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), ["photocraft", "wordcraft"]);
         let order = sent.borrow().iter().rev().find_map(|command| match command {
@@ -7037,6 +7324,7 @@ fn table_pin_menu_moves_rows_across_installation_status() {
     h.set_size(egui::vec2(1300.0, 1200.0));
     h.run_steps(4);
     h.state_mut().as_mut().unwrap().settings.pinned = vec!["photocraft".into(), "vectorcraft".into()];
+    unlock_card_order(&mut h);
     h.run_steps(4);
     h.get_by_label("More actions for PhotoCraft").click();
     h.run_steps(4);
@@ -7077,7 +7365,7 @@ fn compact_header_menu_keeps_all_pages_and_window_controls_reachable() {
     }
     h.get_by_label("Nightly").click();
     h.run_steps(4);
-    h.get_by_label("Developer Builds");
+    h.get_by_label("Nightly settings"); // The Nightly page has no title; its toolbar marks it.
     h.get_by_label("Browse…").click();
     h.run_steps(3);
     h.get_by_label("Apps").click();
@@ -7153,4 +7441,254 @@ fn catalog_table_adapts_columns_below_1200_px_without_legacy_table() {
         assert!(update.right() < open.left() && open.right() < menu.left(), "{width}: actions order {update:?} {open:?} {menu:?}");
         h.check_accessibility();
     }
+}
+
+#[test]
+fn apps_cards_not_installed_show_a_download_total_once_the_backend_sends_one() {
+    let (mut quiet, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    quiet.run_steps(4);
+    assert!(quiet.query_by_label_contains("downloads").is_none(), "nothing shows before a total is known");
+
+    let mut with_counts = events();
+    with_counts.push(Event::DownloadCount { app: "photocraft".into(), total: 2_750_000 });
+    with_counts.push(Event::DownloadCount { app: "cadcraft".into(), total: 48_213 });
+    with_counts.push(Event::DownloadCount { app: "vectorcraft".into(), total: 1 });
+    with_counts.push(Event::DownloadCount { app: "mailcraft".into(), total: 3_400 });
+    let (mut harness, _) = harness_with(with_counts, ViewMode::Grid, egui::Theme::Dark, true, 1.0);
+    harness.run_steps(4);
+    // Cards not installed show the total on their footer line; PhotoCraft is installed, so it doesn't.
+    harness.get_by_label_contains("48k downloads");
+    harness.get_by_label_contains("1 download");
+    harness.get_by_label_contains("3.4k downloads"); // A community app's card, not installed.
+    assert!(harness.query_by_label_contains("1 downloads").is_none(), "one download reads in the singular");
+    assert!(harness.query_by_label_contains("M downloads").is_none(), "an installed app's card leaves the total out");
+    // The total sits on the footer line beside Install, below the publisher line.
+    let total = harness.get_by_label_contains("48k downloads").rect();
+    assert!(
+        harness.query_all_by_label_contains("By ").all(|by| by.rect().bottom() <= total.top() || by.rect().top() >= total.bottom()),
+        "the total is off the publisher line"
+    );
+    assert!(harness.query_by_label("Available to install").is_none(), "the Install button already says it");
+}
+
+#[test]
+fn table_view_has_no_sort_picker_at_any_width() {
+    let (mut h, _) = harness(ViewMode::Table, egui::Theme::Dark, true);
+    for width in [1000.0, 1440.0] {
+        h.set_size(egui::vec2(width, 900.0));
+        h.run_steps(3);
+        // Its column headers sort it; a picker beside them named the wrong order (Description read as Name).
+        assert!(h.query_all_by_label_contains(", Sort").next().is_none(), "{width}: no Sort picker in Table view");
+    }
+}
+
+#[test]
+fn folding_details_keeps_keyboard_focus_on_close() {
+    // Both layouts replace their Close control at the midpoint of the crossfade.
+    for width in [1440.0, 1180.0] {
+        let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+        h.set_size(egui::vec2(width, 1000.0));
+        h.run_steps(8);
+        h.get_by_label("PhotoCraft details").click();
+        h.run_steps(30);
+        h.get_by_label("Close (Esc)").focus();
+        h.run_steps(2);
+        assert!(h.get_by_label("Close (Esc)").is_focused());
+        let frame = details_frame(&h);
+        h.hover_at(egui::pos2(frame.center().x, frame.top() + 60.0));
+        h.run_steps(2);
+        // Swap during the crossfade, finish folding, swap back during the crossfade,
+        // then finish expanding. Endpoint-only transfer misses the first swap.
+        for points in [48.0, 100.0, -124.0, -24.0] {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -points),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(60);
+            let active: Vec<_> = h
+                .query_all_by_role_and_label(egui::accesskit::Role::Button, "Close (Esc)")
+                .filter(|node| !node.accesskit_node().is_disabled())
+                .collect();
+            assert_eq!(active.len(), 1, "one active Close at {width} after scrolling {points}");
+            assert!(active[0].is_focused(), "the active Close keeps focus at {width} after scrolling {points}");
+        }
+        h.key_press(egui::Key::Enter);
+        h.run_steps(30);
+        assert!(h.query_by_label("Close (Esc)").is_none(), "Enter still closes the drawer after both header replacements");
+        h.check_accessibility();
+    }
+}
+
+/// The drag marks on screen, in reading order: top row first, left to right.
+fn drag_marks(h: &Harness<'_, Option<LauncherUi>>) -> Vec<egui::Rect> {
+    let mut marks: Vec<egui::Rect> = h.query_all_by_label_contains("Reorder ").map(|n| n.rect()).collect();
+    marks.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+    marks
+}
+
+/// Locked is the default (Jeremy, 05/12), so nothing moves by accident: no card shows a drag
+/// mark until the lock beside Sort is opened, and closing it takes the marks away again.
+#[test]
+fn the_card_order_is_locked_until_the_lock_beside_sort_is_opened() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.run_steps(6);
+    assert!(drag_marks(&h).is_empty(), "a locked order shows no drag marks");
+    let lock = h.get_by_label("Unlock card order").rect();
+    let sort = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Installed, Sort").rect();
+    assert!((lock.left() - sort.right()).abs() <= 2.0 && (lock.center().y - sort.center().y).abs() <= 1.0, "joined to Sort: {sort:?} / {lock:?}");
+    h.get_by_label("Unlock card order").click();
+    h.run_steps(3);
+    assert!(!h.state().as_ref().unwrap().settings.order_locked());
+    assert!(!drag_marks(&h).is_empty(), "unlocked, every card has a drag mark");
+    h.get_by_label("Unlock card order").click();
+    h.run_steps(3);
+    assert!(h.state().as_ref().unwrap().settings.order_locked());
+    assert!(drag_marks(&h).is_empty());
+    // The list view has no cards to drag, so it has no lock.
+    h.state_mut().as_mut().unwrap().settings.view = ViewMode::Table;
+    h.run_steps(3);
+    assert!(h.query_by_label("Unlock card order").is_none());
+}
+
+/// Every move works without a pointer: the arrow keys on a focused drag mark move the card one
+/// place. Moving under another sort takes the order on screen as the custom order, so only the
+/// two cards trade places and Sort reads Custom.
+#[test]
+fn arrow_keys_on_a_drag_mark_move_the_card_and_make_the_order_custom() {
+    use artcraft_launcher_ui_egui::settings::SortKey;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    unlock_card_order(&mut h);
+    h.run_steps(6);
+    let before = h.state().as_ref().unwrap().visible_ids_for_test();
+    assert_ne!(h.state().as_ref().unwrap().settings.sort, SortKey::Custom);
+    let first = drag_marks(&h)[0];
+    h.query_all_by_label_contains("Reorder ").find(|n| n.rect() == first).unwrap().focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(4);
+    let after = h.state().as_ref().unwrap().visible_ids_for_test();
+    assert_eq!((after[0], after[1]), (before[1], before[0]), "the first two cards traded places");
+    assert_eq!(after[2..], before[2..], "no other card moved");
+    assert_eq!(h.state().as_ref().unwrap().settings.sort, SortKey::Custom);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Custom, Sort");
+    // The mark is named after its app, so focus followed the card: the same key moves it on.
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(4);
+    assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), before);
+}
+
+/// Dragging a card by its mark moves it to the slot under the middle of the lifted card. Escape
+/// during the drag puts back both the order and the sort it started from; a release keeps them.
+#[test]
+fn dragging_a_card_by_its_mark_reorders_it_and_escape_puts_the_order_and_sort_back() {
+    use artcraft_launcher_ui_egui::settings::SortKey;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    unlock_card_order(&mut h);
+    h.run_steps(6);
+    let before = h.state().as_ref().unwrap().visible_ids_for_test();
+    let sort = h.state().as_ref().unwrap().settings.sort;
+    let lift = |h: &mut Harness<'static, Option<LauncherUi>>| {
+        let marks = drag_marks(h);
+        assert!((marks[0].top() - marks[1].top()).abs() < 1.0, "the first two cards share a row");
+        let (from, to) = (marks[0].center(), marks[1].center());
+        h.hover_at(from);
+        h.run_steps(2);
+        h.drag_at(from);
+        h.run_steps(2);
+        h.hover_at(from + egui::vec2(8.0, 0.0));
+        h.run_steps(2);
+        h.hover_at(to);
+        h.run_steps(4);
+        to
+    };
+    lift(&mut h);
+    let moved = h.state().as_ref().unwrap().visible_ids_for_test();
+    assert_eq!((moved[0], moved[1]), (before[1], before[0]), "the card under the lifted one gave up its slot");
+    assert_eq!(h.state().as_ref().unwrap().settings.sort, SortKey::Custom);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), before, "Escape puts the order back");
+    assert_eq!(h.state().as_ref().unwrap().settings.sort, sort, "and the sort");
+    let at = h.state().as_ref().unwrap().visible_ids_for_test();
+    // Let go of the cancelled drag, then drag again and release over the slot.
+    h.drop_at(egui::pos2(4.0, 4.0));
+    h.run_steps(3);
+    assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), at);
+    let to = lift(&mut h);
+    h.drop_at(to);
+    h.run_steps(4);
+    let kept = h.state().as_ref().unwrap().visible_ids_for_test();
+    assert_eq!((kept[0], kept[1]), (before[1], before[0]), "a release keeps the new order");
+    assert_eq!(h.state().as_ref().unwrap().settings.sort, SortKey::Custom);
+}
+
+/// A drag whose button comes up on another page has ended: back on Apps, the card under the
+/// pointer keeps its place.
+#[test]
+fn a_card_drag_released_on_another_page_moves_nothing_on_the_way_back() {
+    use artcraft_launcher_ui_egui::Page;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    unlock_card_order(&mut h);
+    h.run_steps(6);
+    let before = h.state().as_ref().unwrap().visible_ids_for_test();
+    let marks = drag_marks(&h);
+    let (from, to) = (marks[0].center(), marks[1].center());
+    h.hover_at(from);
+    h.run_steps(2);
+    h.drag_at(from);
+    h.run_steps(2);
+    h.hover_at(from + egui::vec2(8.0, 0.0));
+    h.run_steps(2);
+    h.state_mut().as_mut().unwrap().set_page(Page::Fonts);
+    h.run_steps(2);
+    h.hover_at(to);
+    h.drop_at(to);
+    h.run_steps(2);
+    h.state_mut().as_mut().unwrap().set_page(Page::Apps);
+    // The pointer is over the next card's slot when the page comes back.
+    h.hover_at(to);
+    h.run_steps(4);
+    assert_eq!(h.state().as_ref().unwrap().visible_ids_for_test(), before, "the released drag moved no card");
+}
+
+/// A right-click on an Apps card opens the same menu as its "…" button, and does not open the
+/// app's details.
+#[test]
+fn a_right_click_on_an_apps_card_opens_its_more_menu() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.run_steps(6);
+    assert!(h.query_by_label("Pin to top").is_none());
+    h.get_by_label("PhotoCraft details").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Pin to top");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Dialog, "App details: PhotoCraft").is_none());
+}
+
+/// The toolbar scrolls away with the cards instead of covering them. Back to top shows only once
+/// the toolbar is out of sight, and brings the page back to it.
+#[test]
+fn back_to_top_shows_once_the_toolbar_has_scrolled_away_and_brings_it_back() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1180.0, 600.0));
+    h.run_steps(8);
+    let toolbar = h.get_by_label("All apps").rect();
+    assert!(h.query_by_label("Back to top").is_none(), "nothing to go back to at the top of the page");
+    h.event(egui::Event::PointerMoved(egui::pos2(300.0, 400.0)));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -600.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(30);
+    let scrolled = h.get_by_label("All apps").rect();
+    assert!(scrolled.bottom() < toolbar.top(), "the toolbar scrolled away with the cards: {toolbar:?} -> {scrolled:?}");
+    h.get_by_label("Back to top").click();
+    h.run_steps(30);
+    assert_eq!(h.get_by_label("All apps").rect(), toolbar, "the page is back at its top");
+    assert!(h.query_by_label("Back to top").is_none());
 }
