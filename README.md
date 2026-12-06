@@ -14,7 +14,7 @@ El contenido y todos los enlaces están en HTML. script.js solo añade entradas 
 
 Consultar las releases públicas de los cinco repositorios. Usar browser_download_url de cada asset; no reconstruir URLs ni inferir paquetes desde una etiqueta. Actualizar versiones por plataforma y fecha de revisión. Excluir borradores; una etiqueta Latest no demuestra disponibilidad para todos los sistemas.
 
-Catálogo consultado el 15 de noviembre de 2026: Words v0.18.1-mirai.2, Calc v0.19.1-mirai.1, Presentations v0.19.0-mirai.1, Reader v0.21.1-mirai.1 y Launcher v0.19.3 ofrecen paquetes Windows x64 y ARM64, Linux y web. Las releases actuales de Windows usan certificados autofirmados; los paquetes Linux no están firmados. También se enlazan Presentations v0.15.1 y Launcher v0.19.2, sin firma. Consultar las notas de cada release antes de instalar.
+Catálogo consultado el 6 de diciembre de 2026: Words v0.20.1-mirai.1, Calc v0.20.0-mirai.1, Presentations v0.20.0-mirai.1, Reader v0.23.1-mirai.1 y Launcher v0.20.8. La página enlaza MSI y ZIP portátil para Windows x64 y ARM64, RPM para Fedora x86_64 y sumas SHA-256. Las releases también ofrecen otros paquetes Linux y web. Los MSI enlazados usan un certificado autofirmado (Mirai Apps). Consultar las notas de cada release antes de instalar.
 
 ## Recursos
 
