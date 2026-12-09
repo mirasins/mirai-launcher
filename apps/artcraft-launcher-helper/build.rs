@@ -22,8 +22,10 @@ fn main() {
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../../assets/app-icon/artcraft-launcher.ico")
-        .set("ProductName", "ArtCraft Launcher")
-        .set("FileDescription", "ArtCraft Launcher installer helper")
+        // User-facing Windows strings match the desktop app (`Mirai Launcher`); machine names stay
+        // upstream's so installs and paths continue to line up.
+        .set("ProductName", "Mirai Launcher")
+        .set("FileDescription", "Mirai Launcher installer helper")
         .set("CompanyName", "Learning Machines LLC")
         .set("LegalCopyright", "Copyright (c) the ArtCraft Launcher authors. MIT OR Apache-2.0.")
         .set("OriginalFilename", "artcraft-launcher-helper.exe")
