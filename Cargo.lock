@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "artcraft-launcher-helper"
-version = "0.20.7"
+version = "0.20.8"
 dependencies = [
  "artcraft-launcher-native",
  "log",

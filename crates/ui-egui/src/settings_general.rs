@@ -223,12 +223,11 @@ impl LauncherUi {
         // on the Host API for upstream's deep-link path, but is not the fork's community surface.
         rows_card(ui, |ui| {
             use artcraft_launcher_core::catalog::{COMMUNITY_URL, ISSUES_URL, UPSTREAM_URL, WEBSITE_URL};
-            setting_row(ui, tl!("Join the Mirai community"), tl!("Questions, ideas and news from the Mirai community"), |ui, _| {
+            // Row titles and button labels stay distinct so accessibility queries see one node each.
+            setting_row(ui, tl!("Questions, ideas and news from the Mirai community"), "", |ui, _| {
                 if widgets::button(ui, tl!("Join the Mirai community"), Kind::Primary, 0.0).on_hover_text(COMMUNITY_URL).clicked() {
                     widgets::open_external_link(ui.ctx(), COMMUNITY_URL);
                 }
-            });
-            setting_row(ui, tl!("Report an issue"), "", |ui, _| {
                 if widgets::button(ui, tl!("Report an issue"), Kind::Secondary, 0.0).on_hover_text(ISSUES_URL).clicked() {
                     widgets::open_external_link(ui.ctx(), ISSUES_URL);
                 }
