@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use artcraft_launcher_core::details::AppDetails;
 use artcraft_launcher_core::protocol::{
-    Backend, CANCELLED, Capabilities, Command, Event, INSTALL_CANCELLED, JobPhase, LatestRelease, Origin, PausedDownload, Source,
+    Backend, CANCELLED, Capabilities, Command, Event, INSTALL_CANCELLED, JobPhase, LatestRelease, Origin, PausedDownload, Source, WayBack,
 };
 use artcraft_launcher_core::release::{Asset, Release};
 use artcraft_launcher_core::status::InstallSource;
@@ -261,6 +261,12 @@ fn harness_with_title_bar(
     harness_full(events, view, theme, manage, scale, bar, Rc::default(), None)
 }
 
+thread_local! {
+    /// How often this test's host was asked to clear the downloads cache. Each test has its own
+    /// thread, so its own count.
+    static CACHE_CLEARS: Cell<u32> = const { Cell::new(0) };
+}
+
 #[allow(clippy::too_many_arguments)] // Test fixture inputs vary independently across existing cases.
 /// Builds a harness with the full fixture matrix (events, view, theme, manage mode, scale, title
 /// bar, pictures and platform), forces English labels, and returns the recorded commands.
@@ -278,6 +284,10 @@ fn harness_full(
     impl Host for HeaderHost {
         fn title_bar(&self) -> artcraft_launcher_ui_egui::TitleBar {
             self.0
+        }
+        fn clear_download_cache(&mut self) -> Result<(), String> {
+            CACHE_CLEARS.with(|clears| clears.set(clears.get() + 1));
+            Ok(())
         }
     }
     // Integration tests compile without cfg!(test), so system_lang() picks up the
@@ -1049,34 +1059,34 @@ fn dialog_button<'h>(h: &'h Harness<'static, Option<LauncherUi>>, label: &'h str
 }
 
 #[test]
-/// A chosen version the launcher already knows it won't install (going back from a copy whose
-/// version isn't published, so nothing could be put back) leaves Open as the card's main action,
-/// with the install beside it greyed out and saying why (#1616).
-fn a_chosen_version_that_cant_go_back_keeps_open_on_the_card() {
-    let (rc, latest) = rc_and_latest();
-    let (mut h, sent, _) = versions_harness(windows_with_msi_photocraft("0.24.0"), Some(rc.clone()), vec![rc, latest]);
-    h.state_mut()
-        .as_mut()
-        .expect("the harness built the launcher")
-        .settings
-        .versions
-        .insert("photocraft".into(), artcraft_launcher_core::protocol::VersionTrack::Pinned("v0.24.0-rc.1".into()));
-    h.run_steps(8);
-    h.get_by_label("More actions for PhotoCraft").scroll_to_me();
-    h.run_steps(3);
-    let install = h.get_by_label("Install version v0.24.0-rc.1");
-    assert!(install.accesskit_node().is_disabled(), "going back would be refused");
-    install.hover();
+/// Going back from a copy whose release was withdrawn, with nothing published to put back
+/// (#1738): Install is offered, the backend asks first, and the question says that a failure
+/// leaves the app uninstalled. Going ahead sends the same release with that answer.
+fn a_withdrawn_copy_goes_back_once_the_person_agrees_to_no_way_back() {
+    let latest = windows_photocraft("0.23.1");
+    let (mut h, sent, queue) = version_menu_on(windows_with_msi_photocraft("0.24.0"), latest.clone(), vec![latest]);
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "v0.23.1 (latest release)").next().expect("the latest release is offered").click();
     h.run_steps(4);
-    h.get_by_label_contains("PhotoCraft 0.24.0 isn't published any more");
+    let install = dialog_button(&h, "Install version v0.23.1");
+    assert!(!install.accesskit_node().is_disabled(), "going back asks instead of being refused");
     sent.borrow_mut().clear();
-    h.get_by_label("Open 0.24.0").click();
-    h.run_steps(3);
-    assert_eq!(launches_and_installs(&sent, "photocraft"), (1, 0), "Open works: {:?}", sent.borrow());
+    install.click();
+    h.run_steps(4);
+    assert_eq!(installs(&sent), [Command::InstallChosen { app: "photocraft".into(), tag: "v0.23.1".into(), fallback: None }]);
+    queue.borrow_mut().extend([
+        Event::GoBackFallback { app: "photocraft".into(), installed: "0.24.0".into(), chosen: "v0.23.1".into(), fallback: WayBack::Nothing },
+        Event::JobFinished {
+            app: "photocraft".into(),
+            result: Err("PhotoCraft 0.24.0 isn't published, so going back waits for your answer.".into()),
+        },
+    ]);
+    h.run_steps(6);
+    h.get_by_label_contains("if going back to 0.23.1 fails, the launcher can't put it back");
     sent.borrow_mut().clear();
-    h.get_by_label("Install version v0.24.0-rc.1").click();
-    h.run_steps(3);
-    assert!(installs(&sent).is_empty(), "the refused install sends nothing: {:?}", sent.borrow());
+    h.get_by_label("Go back").click();
+    h.run_steps(4);
+    let agreed = Command::InstallChosen { app: "photocraft".into(), tag: "v0.23.1".into(), fallback: Some(WayBack::Nothing) };
+    assert_eq!(installs(&sent), [agreed], "{:?}", sent.borrow());
 }
 
 #[test]
@@ -1113,7 +1123,12 @@ fn a_stuck_copy_goes_back_to_the_latest_release_after_a_warning() {
     dialog_button(&h, "Install version v0.23.1").click();
     h.run_steps(4);
     queue.borrow_mut().extend([
-        Event::GoBackFallback { app: "photocraft".into(), installed: "0.24.0".into(), chosen: "v0.23.1".into(), fallback: "v0.24.0-rc.1".into() },
+        Event::GoBackFallback {
+            app: "photocraft".into(),
+            installed: "0.24.0".into(),
+            chosen: "v0.23.1".into(),
+            fallback: WayBack::Release("v0.24.0-rc.1".into()),
+        },
         Event::JobFinished {
             app: "photocraft".into(),
             result: Err("PhotoCraft 0.24.0 isn't published, so going back waits for your answer.".into()),
@@ -1125,7 +1140,7 @@ fn a_stuck_copy_goes_back_to_the_latest_release_after_a_warning() {
     sent.borrow_mut().clear();
     h.get_by_label("Go back").click();
     h.run_steps(4);
-    let agreed = Command::InstallChosen { app: "photocraft".into(), tag: "v0.23.1".into(), fallback: Some("v0.24.0-rc.1".into()) };
+    let agreed = Command::InstallChosen { app: "photocraft".into(), tag: "v0.23.1".into(), fallback: Some(WayBack::Release("v0.24.0-rc.1".into())) };
     assert_eq!(installs(&sent), std::slice::from_ref(&agreed), "{:?}", sent.borrow());
     // The connection drops mid-download: Resume asks for the same release by name, with the same answer.
     queue.borrow_mut().extend([
@@ -1158,7 +1173,12 @@ fn a_connection_caused_pause_keeps_the_agreed_version() {
     dialog_button(&h, "Install version v0.23.1").click();
     h.run_steps(4);
     queue.borrow_mut().extend([
-        Event::GoBackFallback { app: "photocraft".into(), installed: "0.24.0".into(), chosen: "v0.23.1".into(), fallback: "v0.24.0-rc.1".into() },
+        Event::GoBackFallback {
+            app: "photocraft".into(),
+            installed: "0.24.0".into(),
+            chosen: "v0.23.1".into(),
+            fallback: WayBack::Release("v0.24.0-rc.1".into()),
+        },
         Event::JobFinished {
             app: "photocraft".into(),
             result: Err("PhotoCraft 0.24.0 isn't published, so going back waits for your answer.".into()),
@@ -1168,7 +1188,7 @@ fn a_connection_caused_pause_keeps_the_agreed_version() {
     sent.borrow_mut().clear();
     h.get_by_label("Go back").click();
     h.run_steps(4);
-    let agreed = Command::InstallChosen { app: "photocraft".into(), tag: "v0.23.1".into(), fallback: Some("v0.24.0-rc.1".into()) };
+    let agreed = Command::InstallChosen { app: "photocraft".into(), tag: "v0.23.1".into(), fallback: Some(WayBack::Release("v0.24.0-rc.1".into())) };
     assert_eq!(installs(&sent), std::slice::from_ref(&agreed), "{:?}", sent.borrow());
     // The connection keeps dropping: the download pauses, and the job ends as a pause that says so.
     queue.borrow_mut().extend([
@@ -1251,10 +1271,10 @@ fn a_fresh_install_confirms_the_folder_and_configures_before_installing() {
     let (mut h, sent) = folder_harness(picked.clone());
     h.run_steps(8);
     open_settings_category(&mut h, "Storage");
-    h.get_by_label("Browse…").scroll_to_me();
+    h.get_all_by_label("Change").next().expect("the install folder's Change button").scroll_to_me();
     h.run_steps(4);
     *picked.borrow_mut() = Some("/Volumes/Craft Apps".into());
-    h.get_by_label("Browse…").click();
+    h.get_all_by_label("Change").next().expect("the install folder's Change button").click();
     h.run_steps(3);
     assert_eq!(h.state().as_ref().unwrap().settings.install_locations.root.as_deref(), Some("/Volumes/Craft Apps"));
     h.get_by_label("Done").click();
@@ -1434,9 +1454,9 @@ fn the_install_folder_fields_default_to_the_hosts_answer() {
     h.run_steps(8);
     // Settings' install folder starts at the host's default.
     open_settings_category(&mut h, "Storage");
-    h.get_by_label("Browse…").scroll_to_me();
+    h.get_all_by_label("Change").next().expect("the install folder's Change button").scroll_to_me();
     h.run_steps(4);
-    h.get_by_label("Browse…").click();
+    h.get_all_by_label("Change").next().expect("the install folder's Change button").click();
     h.run_steps(3);
     assert_eq!(initial.borrow().as_ref(), Some(&Some("/Applications".into())));
     h.get_by_label("Done").click();
@@ -1544,9 +1564,9 @@ fn settings_shows_a_default_folder_only_when_every_app_shares_it() {
         let (mut h, initial) = windows_package_harness(apps, vec![]);
         h.run_steps(8);
         open_settings_category(&mut h, "Storage");
-        h.get_by_label("Browse…").scroll_to_me();
+        h.get_all_by_label("Change").next().expect("the install folder's Change button").scroll_to_me();
         h.run_steps(4);
-        h.get_by_label("Browse…").click();
+        h.get_all_by_label("Change").next().expect("the install folder's Change button").click();
         h.run_steps(3);
         initial.take()
     };
@@ -3644,7 +3664,7 @@ fn the_current_desktop_setting_is_only_offered_where_the_os_has_desktops() {
     h.run_steps(6);
     h.get_by_label("Settings").click();
     h.run_steps(4);
-    assert!(h.query_by_label("Show the window on the current desktop").is_none());
+    assert!(h.query_by_label("Open on the current desktop").is_none());
     // On by default for everyone; macOS shows it in Settings (DesktopHost::has_desktops).
     assert!(Settings::default().show_on_current_desktop);
 }
@@ -6215,6 +6235,74 @@ fn launcher_version_padlock_confirms_and_returns_to_settings() {
     assert!(sent.borrow().iter().any(|c| matches!(c, Command::Configure(options) if options.launcher_version == VersionTrack::Stable)));
 }
 
+/// Until the backend says the choice can be changed, Change is off and opens nothing, and the row
+/// says so in its own text.
+#[test]
+fn app_access_change_is_off_while_the_backend_says_it_cannot_be_changed() {
+    use artcraft_launcher_core::protocol::{McpAccess, McpAgents, McpAppAccess};
+    let apps = vec![McpAppAccess { id: "photocraft".into(), name: "PhotoCraft".into(), allowed: true }];
+    let agents = McpAgents {
+        flag_on: true,
+        gateway_found: true,
+        enabled: true,
+        apps: 1,
+        access: McpAccess { all: true, apps, editable: false },
+        ..Default::default()
+    };
+    let mut evs = events();
+    evs.push(Event::Mcp { agents });
+    let (mut h, sent) = harness_with(evs, ViewMode::Grid, egui::Theme::Dark, true, 1.0);
+    h.run_steps(6);
+    open_settings_category(&mut h, "MCP connections");
+    h.get_by_label("Change app access").scroll_to_me();
+    h.run_steps(6);
+    assert!(h.get_by_label("Change app access").accesskit_node().is_disabled(), "Change is off");
+    assert!(h.query_by_label_contains("Changing this comes later.").is_some(), "the row says why");
+    h.get_by_label("Change app access").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Only apps I choose").is_none(), "the dialog does not open");
+    assert!(!sent.borrow().iter().any(|c| matches!(c, Command::McpSetAccess { .. })), "nothing is sent");
+}
+
+/// Settings › AI agents › App access: Change opens the modal, and Done sends the apps left ticked.
+#[test]
+fn app_access_modal_sends_only_the_apps_left_ticked() {
+    use artcraft_launcher_core::protocol::{McpAccess, McpAgents, McpAppAccess};
+    let app = |id: &str, name: &str| McpAppAccess { id: id.into(), name: name.into(), allowed: true };
+    let access = McpAccess { all: true, apps: vec![app("photocraft", "PhotoCraft"), app("wordcraft", "WordCraft")], editable: true };
+    let agents = McpAgents { flag_on: true, gateway_found: true, enabled: true, apps: 2, access, ..Default::default() };
+    let mut evs = events();
+    evs.push(Event::Mcp { agents });
+    let (mut h, sent) = harness_with(evs, ViewMode::Grid, egui::Theme::Dark, true, 1.0);
+    h.run_steps(6);
+    open_settings_category(&mut h, "MCP connections");
+    h.get_by_label("Change app access").scroll_to_me();
+    h.run_steps(6);
+    h.get_by_label("Change app access").click();
+    h.run_steps(4);
+    // Cancel changes nothing.
+    h.get_by_label("Only apps I choose").click();
+    h.run_steps(3);
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(!sent.borrow().iter().any(|c| matches!(c, Command::McpSetAccess { .. })), "Cancel must not send the choice");
+    h.get_by_label("Change app access").click();
+    h.run_steps(4);
+    h.get_by_label("Only apps I choose").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "PhotoCraft").click();
+    h.run_steps(3);
+    h.get_by_label("1 of 2 apps");
+    // Settings' own back arrow is named Done too; the modal is drawn after it.
+    h.get_all_by_label("Done").last().expect("the modal's Done").click();
+    h.run_steps(3);
+    let sent = sent.borrow();
+    assert!(
+        sent.iter().any(|c| matches!(c, Command::McpSetAccess { all: false, apps } if apps.as_slice() == ["wordcraft"])),
+        "the app that was unticked is left out"
+    );
+}
+
 /// Settings › AI agents: the switch, and Add / Remove per MCP client, each sending one command.
 #[test]
 fn ai_agents_switch_and_client_buttons_send_their_commands() {
@@ -6227,6 +6315,7 @@ fn ai_agents_switch_and_client_buttons_send_their_commands() {
             gateway_found: true,
             enabled: true,
             apps: 3,
+            access: Default::default(),
             clients: vec![
                 client(McpClient::ClaudeDesktop, "Claude Desktop", true, false),
                 client(McpClient::Cursor, "Cursor", true, true),
@@ -6237,9 +6326,10 @@ fn ai_agents_switch_and_client_buttons_send_their_commands() {
     });
     let (mut h, sent) = harness_with(evs, ViewMode::Grid, egui::Theme::Dark, true, 1.0);
     h.run_steps(6);
-    open_settings_category(&mut h, "AI agents");
-    h.get_all_by_label("Apps agents can reach: 3").next().unwrap().scroll_to_me();
+    open_settings_category(&mut h, "MCP connections");
+    h.get_by_label("Other clients").scroll_to_me();
     h.run_steps(6);
+    assert!(h.query_by_label("LM Studio").is_none(), "a client that isn't on this computer isn't listed");
     snapshot(&mut h, "settings-ai-agents");
     // Other clients: the configuration in each format, copied with a note saying so.
     for label in ["Copy JSON", "Copy for VS Code", "Copy for Codex (TOML)"] {
@@ -6254,7 +6344,7 @@ fn ai_agents_switch_and_client_buttons_send_their_commands() {
     h.run_steps(3);
     h.get_by_label("Remove").click();
     h.run_steps(3);
-    h.get_by_label("Let AI agents use Craft apps").click();
+    h.get_by_label("Allow MCP connections to Craft apps").click();
     h.run_steps(2);
     let sent = sent.borrow();
     assert!(sent.iter().any(|c| matches!(c, Command::McpSetClient { client: McpClient::ClaudeDesktop, added: true })));
@@ -6276,6 +6366,7 @@ fn ai_agents_offer_to_restart_a_client_right_after_adding_it() {
         gateway_found: true,
         enabled: true,
         apps: 3,
+        access: Default::default(),
         clients: vec![
             McpClientState { client: McpClient::ClaudeDesktop, name: "Claude Desktop".into(), installed: true, added, restartable: true },
             McpClientState { client: McpClient::ClaudeCode, name: "Claude Code".into(), installed: true, added, restartable: false },
@@ -6284,8 +6375,8 @@ fn ai_agents_offer_to_restart_a_client_right_after_adding_it() {
     };
     let machine = Machine { more: vec![Event::Mcp { agents: agents(false) }], ..Default::default() };
     let (mut h, sent, queue) = versions_harness(machine, None, vec![]);
-    open_settings_category(&mut h, "AI agents");
-    h.get_by_label("Quick install").scroll_to_me();
+    open_settings_category(&mut h, "MCP connections");
+    h.get_by_label("MCP clients").scroll_to_me();
     h.run_steps(4);
     assert!(h.query_by_label("Restart Claude Desktop").is_none(), "nothing to restart before adding");
     // The font sources' "Add" button comes last in the tree: it sits in the other column.
@@ -6311,9 +6402,9 @@ fn ai_agents_without_the_gateway_offer_no_switch() {
     evs.push(Event::Mcp { agents: artcraft_launcher_core::protocol::McpAgents { flag_on: true, ..Default::default() } });
     let (mut h, _sent) = harness_with(evs, ViewMode::Grid, egui::Theme::Dark, true, 1.0);
     h.run_steps(6);
-    open_settings_category(&mut h, "AI agents");
+    open_settings_category(&mut h, "MCP connections");
     h.get_by_label("The Craft gateway (craft-ai-mcp) is not installed beside the launcher.");
-    assert!(h.query_by_label("Let AI agents use Craft apps").is_none());
+    assert!(h.query_by_label("Allow MCP connections to Craft apps").is_none());
 }
 
 /// When the gateway went away while agents were on, they can still be turned off and the entries
@@ -6329,19 +6420,20 @@ fn ai_agents_left_on_without_the_gateway_can_still_be_turned_off() {
             gateway_found: false,
             enabled: true,
             apps: 2,
+            access: Default::default(),
             clients: vec![client(McpClient::ClaudeDesktop, "Claude Desktop", false), client(McpClient::Cursor, "Cursor", true)],
             gateway: None,
         },
     });
     let (mut h, sent) = harness_with(evs, ViewMode::Grid, egui::Theme::Dark, true, 1.0);
     h.run_steps(6);
-    open_settings_category(&mut h, "AI agents");
-    h.get_all_by_label("Apps agents can reach: 2").next().unwrap().scroll_to_me();
+    open_settings_category(&mut h, "MCP connections");
+    h.get_by_label("MCP clients").scroll_to_me();
     h.run_steps(6);
     assert_eq!(h.query_all_by_label("Add").count(), 0, "nothing to add without the gateway");
     h.get_by_label("Remove").click();
     h.run_steps(3);
-    h.get_by_label("Let AI agents use Craft apps").click();
+    h.get_by_label("Allow MCP connections to Craft apps").click();
     h.run_steps(3);
     let sent = sent.borrow();
     assert!(sent.iter().any(|c| matches!(c, Command::McpSetClient { client: McpClient::Cursor, added: false })));
@@ -6354,12 +6446,14 @@ fn ai_agents_left_on_without_the_gateway_can_still_be_turned_off() {
 fn ai_agents_stay_hidden_until_their_flag_is_on() {
     use artcraft_launcher_core::protocol::McpAgents;
     let mut evs = events();
-    evs.push(Event::Mcp { agents: McpAgents { flag_on: false, gateway_found: true, enabled: true, apps: 3, clients: vec![], gateway: None } });
+    evs.push(Event::Mcp {
+        agents: McpAgents { flag_on: false, gateway_found: true, enabled: true, apps: 3, access: Default::default(), clients: vec![], gateway: None },
+    });
     let (mut h, _sent) = harness_with(evs, ViewMode::Grid, egui::Theme::Dark, true, 1.0);
     h.run_steps(6);
     h.get_by_label("Settings").click();
     h.run_steps(4);
-    assert!(h.query_by_label("Let AI agents use Craft apps").is_none(), "no agents box without the flag");
+    assert!(h.query_by_label("Allow MCP connections to Craft apps").is_none(), "no agents box without the flag");
     assert!(h.query_by_label("Experimental features").is_none(), "flags have no switches in Settings");
     assert!(h.query_by_label("AI agents (MCP)").is_none());
 }
@@ -6777,6 +6871,11 @@ fn global_search_up_and_enter_open_a_visible_result_from_a_hidden_focused_one() 
     h.run_steps(4);
     assert!(h.query_by_label("↑ ↓ Move   Enter Open   Esc Close").is_none(), "Up and Enter must open the visible result and close the results");
     assert_eq!(h.state().as_ref().expect("launcher").page(), artcraft_launcher_ui_egui::Page::Extensions, "the opened result must be an extension");
+    assert_eq!(
+        h.state().as_ref().expect("launcher").drawn(),
+        artcraft_launcher_ui_egui::Drawn::Page(artcraft_launcher_ui_egui::Page::Extensions),
+        "and Extensions is what the pass drew"
+    );
     // The Extensions page shows the opened extension's name as its filter chip.
     let chip = |name: &str| h.query_by_role_and_label(egui::accesskit::Role::Button, &format!("{name} ×")).is_some();
     assert!(chip("Craft Ext Three"), "the opened result must be the extension Up selected");
@@ -6850,7 +6949,9 @@ fn font_grid_filter_survives_closing_the_popover_and_can_be_cleared() {
     h.run_steps(3);
     assert!(h.query_by_label("Favourites · Example Fixed").is_none());
     h.get_by_label("Favourites · Example Variable");
-    h.get_by_label("Reset filters").click();
+    h.get_by_label("Filters · 1");
+    h.get_by_label("1 of 2 fonts");
+    h.get_by_label("Clear all").click();
     h.run_steps(3);
     h.get_by_label("Favourites · Example Fixed");
     h.get_by_label("Filters").click();
@@ -6905,10 +7006,10 @@ fn feature_flags_default_off_and_ai_agents_visible_on_stable() {
     h.get_by_label("Fonts");
     assert!(h.query_by_label("Extensions").is_none(), "Extensions tab must stay hidden when flag is off");
 
-    // Community dashed card hides the "Open Extensions" CTA when Extensions is off.
+    // The Community dashed card only leads to Extensions, so it is not drawn while Extensions is off.
     h.get_by_label("Community").click();
     h.run_steps(4);
-    h.get_by_label("Add a community app");
+    assert!(h.query_by_label("Add a community app").is_none(), "the Community card must stay hidden when Extensions flag is off");
     assert!(h.query_by_label("Open Extensions").is_none(), "Community CTA must stay hidden when Extensions flag is off");
 
     // Global Search omits the Extensions group when Extensions is off.
@@ -6935,18 +7036,61 @@ fn feature_flags_default_off_and_ai_agents_visible_on_stable() {
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
 
-    // Wide Settings: AI agents is visible by default (#1654, INV-12); Extensions and AI connections are hidden.
+    // Wide Settings: MCP connections is visible by default (#1654, INV-12); Extensions and AI connections are hidden.
     h.get_by_label("Settings").click();
     h.run_steps(6);
-    h.get_by_label("AI agents");
+    h.get_by_label("MCP connections");
     assert!(h.query_by_label("Extensions").is_none(), "Settings -> Extensions must stay hidden when flag is off");
-    assert!(h.query_by_label("AI connections").is_none(), "Settings -> AI connections must stay hidden when flag is off");
+    assert!(h.query_by_label("API & Local Models").is_none(), "Settings -> API & Local Models must stay hidden when flag is off");
 
     // Appearance keeps static "ArtCraft" theme and hides the ThemeCraft "Open Extensions" button.
     h.get_by_label("Appearance").click();
     h.run_steps(4);
     assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "Theme").is_none(), "Theme dropdown stays gated off");
     assert!(h.query_by_label("Open Extensions").is_none(), "Appearance ThemeCraft CTA stays hidden when Extensions flag is off");
+}
+
+#[test]
+fn a_click_in_the_page_leaves_the_drawn_page_as_the_one_that_drew() {
+    use artcraft_launcher_ui_egui::{Drawn, Page};
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    h.state_mut().as_mut().unwrap().set_feature_flags(artcraft_launcher_core::protocol::FeatureFlags { extensions: true, ..Default::default() });
+    h.run_steps(4);
+    h.get_by_label("Community").click();
+    h.run_steps(4);
+    h.get_by_label("Open Extensions").click();
+    // Stop on the pass that takes the click: Apps drew it, and Extensions draws the next one.
+    for _ in 0..4 {
+        h.step();
+        if h.state().as_ref().unwrap().page() == Page::Extensions {
+            break;
+        }
+    }
+    let ui = h.state().as_ref().unwrap();
+    assert_eq!(ui.page(), Page::Extensions, "the click must open Extensions");
+    assert_eq!(ui.drawn(), Drawn::Page(Page::Apps), "the pass that took the click drew Apps");
+    h.step();
+    assert_eq!(h.state().as_ref().unwrap().drawn(), Drawn::Page(Page::Extensions));
+}
+
+/// Settings and the Pre-Release channel draw in place of the page, so a pass that drew one of
+/// them is not named after the page under it.
+#[test]
+fn settings_and_nightly_are_drawn_in_their_own_name() {
+    use artcraft_launcher_ui_egui::{Drawn, Page};
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.state_mut().as_mut().unwrap().settings.nightly_enabled = true;
+    h.run_steps(4);
+    h.get_by_label("Nightly").click();
+    h.run_steps(4);
+    let ui = h.state().as_ref().unwrap();
+    assert_eq!((ui.drawn(), ui.page()), (Drawn::Nightly, Page::Apps));
+    h.get_by_label("Settings").click();
+    h.run_steps(6);
+    assert_eq!(h.state().as_ref().unwrap().drawn(), Drawn::Settings);
 }
 
 #[test]
@@ -6964,6 +7108,7 @@ fn feature_flags_enable_extensions_ai_connections_and_themecraft_sync() {
     h.get_by_label("Extensions");
     h.get_by_label("Community").click();
     h.run_steps(4);
+    h.get_by_label("Add a community app");
     h.get_by_label("Open Extensions");
 
     // Open Settings from Nightly: the Appearance CTA must return to Stable Extensions.
@@ -6972,14 +7117,16 @@ fn feature_flags_enable_extensions_ai_connections_and_themecraft_sync() {
     h.get_by_label("Nightly").click();
     h.run_steps(4);
     h.get_by_label("Nightly settings"); // The Nightly page has no title; its toolbar marks it.
-    // Wide Settings shows AI agents, AI connections, Extensions, and the Theme dropdown in Appearance.
+    // Wide Settings shows MCP connections, AI connections, Extensions, and the Theme dropdown in Appearance.
     h.get_by_label("Settings").click();
     h.run_steps(6);
-    h.get_by_label("AI agents");
+    h.get_by_label("MCP connections");
     assert_eq!(h.query_all_by_label("Extensions").count(), 2, "Extensions appears in both Top Bar and Settings sidebar");
-    h.get_by_label("AI connections").click();
+    h.get_by_label("API & Local Models").click();
     h.run_steps(4);
-    h.get_by_label("AI provider connections are not configurable in this build yet.");
+    // No shell here reads the store: the page says nothing is saved, and its controls are off.
+    h.get_by_label("No AI connection is saved yet.");
+    assert!(h.get_by_label("Add connection").accesskit_node().is_disabled(), "Add connection has no feature behind it yet");
 
     h.get_by_label("Appearance").click();
     h.run_steps(4);
@@ -7030,7 +7177,7 @@ fn extension_filter_dropdown_picks_a_host_inside_the_filters_popover() {
     h.event(button(false));
     h.run_steps(3);
     assert!(h.query_by_label("Reset filters").is_none(), "one click outside both menus closes the popover");
-    h.get_by_label("Filters").click();
+    h.get_by_label("Filters · 1").click();
     h.run_steps(3);
     h.get_by_label("Reset filters");
     h.state_mut().as_mut().expect("launcher").set_page(artcraft_launcher_ui_egui::Page::Apps);
@@ -7040,7 +7187,7 @@ fn extension_filter_dropdown_picks_a_host_inside_the_filters_popover() {
     assert!(h.query_by_label("Reset filters").is_none(), "the popover does not reopen after its page was hidden");
     h.get(egui_kittest::kittest::By::new().role(egui::accesskit::Role::ComboBox).value("All types")).click();
     h.run_steps(3);
-    h.get_by_label("Filters").click();
+    h.get_by_label("Filters · 1").click();
     h.run_steps(3);
     h.get_by_label("Reset filters");
     h.get(egui_kittest::kittest::By::new().role(egui::accesskit::Role::ComboBox).value("figcraft")).click();
@@ -7073,7 +7220,7 @@ fn extension_filter_dropdown_picks_a_host_inside_the_filters_popover() {
     h.run_steps(3);
     assert!(egui::Popup::is_any_open(&h.ctx), "the toolbar dropdown opens with the keyboard");
     assert!(h.query_by_label("Reset filters").is_none(), "opening another popup with the keyboard closes Filters");
-    h.get_by_label("Filters").focus();
+    h.get_by_label("Filters · 1").focus();
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
@@ -7393,7 +7540,7 @@ fn settings_sidebar_scrolls_to_a_focused_category_in_a_short_window() {
     assert!(advanced.rect().bottom() <= 450.0);
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
-    h.get_by_label("Discover nightly builds (Developer Builds page)");
+    h.get_by_label("Allow MCP connections for Nightly apps");
 }
 
 #[test]
@@ -7691,4 +7838,205 @@ fn back_to_top_shows_once_the_toolbar_has_scrolled_away_and_brings_it_back() {
     h.run_steps(30);
     assert_eq!(h.get_by_label("All apps").rect(), toolbar, "the page is back at its top");
     assert!(h.query_by_label("Back to top").is_none());
+}
+
+/// Settings > Extensions has no feature behind its controls yet, so each one is off and disabled.
+/// The card beside them still leads to the Extensions page.
+#[test]
+fn settings_extensions_controls_stay_off_until_a_feature_exists() {
+    use artcraft_launcher_core::protocol::FeatureFlags;
+    use egui::accesskit::{Role, Toggled};
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    if let Some(ui) = h.state_mut().as_mut() {
+        ui.set_feature_flags(FeatureFlags { extensions: true, ai_connections: false, themecraft_sync: false });
+    }
+    h.run_steps(4);
+    open_settings_category(&mut h, "Extensions");
+    for label in ["Update extensions automatically", "Extensions from other makers"] {
+        let switch = h.get_by_role_and_label(Role::Switch, label);
+        assert!(switch.accesskit_node().is_disabled(), "{label} must not be switchable");
+        assert_eq!(switch.accesskit_node().toggled(), Some(Toggled::False), "{label} must read as off");
+    }
+    assert!(h.get_by_label("Browse…").accesskit_node().is_disabled(), "no plugin folder can be chosen yet");
+    h.get_by_label("Open Extensions").click();
+    h.run_steps(4);
+    assert_eq!(h.state().as_ref().unwrap().page(), artcraft_launcher_ui_egui::Page::Extensions);
+}
+
+/// Reset the launcher asks first: the first click and Cancel change nothing, Cancel takes the
+/// keyboard focus, and only the second click puts a setting back to its default.
+#[test]
+fn reset_the_launcher_asks_before_it_changes_a_setting() {
+    use egui::accesskit::Role;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    let default = Settings::default().hide_community_apps;
+    h.state_mut().as_mut().unwrap().settings.hide_community_apps = !default;
+    open_settings_category(&mut h, "Advanced");
+    let changed = |h: &Harness<'_, Option<LauncherUi>>| h.state().as_ref().unwrap().settings.hide_community_apps != default;
+
+    h.get_by_label("Reset…").click();
+    h.run_steps(3);
+    assert!(changed(&h), "the first click only asks");
+    h.get_by_label("This cannot be undone.");
+    assert!(h.get_by_label("Cancel").accesskit_node().is_focused(), "focus goes to the safe answer");
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(changed(&h), "Cancel changes nothing");
+
+    h.get_by_label("Reset…").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Reset").click();
+    h.run_steps(3);
+    assert!(!changed(&h), "the second click resets the setting");
+    h.get_by_label("Reset…");
+}
+
+/// The harness has a paused download and a package that waits to be installed, and both keep
+/// their file in the cache. Reset still resets the settings, leaves the cache alone and says why.
+#[test]
+fn reset_leaves_the_cache_alone_while_a_download_needs_it() {
+    use egui::accesskit::Role;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    let default = Settings::default().hide_community_apps;
+    h.state_mut().as_mut().unwrap().settings.hide_community_apps = !default;
+    open_settings_category(&mut h, "Advanced");
+    h.get_by_label("Reset…").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Reset").click();
+    h.run_steps(3);
+    assert_eq!(h.state().as_ref().unwrap().settings.hide_community_apps, default, "the settings are reset");
+    assert_eq!(CACHE_CLEARS.get(), 0, "the cache is not cleared under a paused download");
+}
+
+/// Density (Settings > Appearance) changes the whole launcher, not only the cards: in Compact a
+/// table's buttons and its rows are shorter than in Comfortable.
+#[test]
+fn compact_density_makes_table_controls_and_rows_shorter() {
+    let (mut h, _) = harness(ViewMode::Table, egui::Theme::Dark, true);
+    h.run_steps(4);
+    // The height of an Install button, and the least distance from one to the next (one row).
+    let measure = |h: &Harness<'_, Option<LauncherUi>>| {
+        let mut rects: Vec<_> = h.query_all_by_label("Install").map(|node| node.rect()).collect();
+        rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let row = rects.windows(2).map(|pair| pair[1].top() - pair[0].top()).filter(|step| *step > 1.0).fold(f32::INFINITY, f32::min);
+        (rects.first().expect("the table offers an app to install").height(), row)
+    };
+    let (comfortable_button, comfortable_row) = measure(&h);
+    assert!(comfortable_row.is_finite(), "the table has two rows with Install");
+    h.state_mut().as_mut().unwrap().settings.compact_density = true;
+    h.run_steps(4);
+    let (compact_button, compact_row) = measure(&h);
+    assert!(compact_button < comfortable_button, "Compact buttons are shorter: {compact_button} against {comfortable_button}");
+    assert!(compact_row < comfortable_row, "Compact rows are shorter: {compact_row} against {comfortable_row}");
+}
+
+/// Choosing Compact in Settings > Appearance changes the page it is on at once: the Density
+/// control itself is shorter, and choosing Comfortable gives it its room back.
+#[test]
+fn choosing_compact_in_settings_makes_its_own_control_shorter() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    open_settings_category(&mut h, "Appearance");
+    let height = |h: &Harness<'_, Option<LauncherUi>>, label: &str| h.get_by_label(label).rect().height();
+    let comfortable = height(&h, "Compact");
+    h.get_by_label("Compact").click();
+    h.run_steps(4);
+    assert!(h.state().as_ref().unwrap().settings.compact_density);
+    let compact = height(&h, "Compact");
+    assert!(compact < comfortable, "the control is shorter in Compact: {compact} against {comfortable}");
+    h.get_by_label("Comfortable").click();
+    h.run_steps(4);
+    assert!((height(&h, "Compact") - comfortable).abs() < 0.5, "Comfortable gives the room back");
+}
+
+/// A Settings row is as tall as its text needs. In Compact with the largest text size, at a width
+/// where the help under "Text size" wraps to a second line, that help stays above the next row.
+#[test]
+fn a_compact_settings_row_grows_to_hold_help_that_wraps() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    open_settings_category(&mut h, "Appearance");
+    h.get_by_label("Compact").click();
+    h.run_steps(4);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Text size").click();
+    h.run_steps(4);
+    h.get_by_label("125%").click();
+    h.run_steps(4);
+    assert_eq!(h.state().as_ref().unwrap().settings.text_scale_pct, Some(125));
+    let mut wrapped = false;
+    for width in (760..=1280).step_by(20) {
+        h.set_size(egui::vec2(width as f32, 820.0));
+        h.run_steps(4);
+        let help = h.get_by_label("Scales text only. Controls and icons stay the same size.").rect();
+        let one_line = h.get_by_label("Launcher color palette.").rect().height();
+        let next = h.get_by_label("Icon size").rect();
+        assert!(help.bottom() <= next.top(), "at {width} wide the help ends at {} and the next row starts at {}", help.bottom(), next.top());
+        wrapped |= help.height() > one_line * 1.5;
+    }
+    assert!(wrapped, "no width made the help wrap, so the rows were never under test");
+}
+
+/// A "Storage locations" row is as tall as its name and folder need. Its buttons are in the
+/// middle of the row, so a row that holds its text has the folder end no further under them than
+/// the name starts above them. In Compact with the largest text size that is still so.
+#[test]
+fn a_compact_storage_location_holds_its_folder_at_the_largest_text_size() {
+    let picked = Rc::new(RefCell::new(Some("/Volumes/Craft Apps".to_owned())));
+    let (mut h, _) = folder_harness(picked);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(8);
+    open_settings_category(&mut h, "Appearance");
+    h.get_by_label("Compact").click();
+    h.run_steps(4);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Text size").click();
+    h.run_steps(4);
+    h.get_by_label("125%").click();
+    h.run_steps(4);
+    assert_eq!(h.state().as_ref().unwrap().settings.text_scale_pct, Some(125));
+    open_settings_category(&mut h, "Storage");
+    h.get_all_by_label("Change").next().expect("the install folder's Change button").click();
+    h.run_steps(4);
+    let folder = h.get_by_label("/Volumes/Craft Apps").rect();
+    let middle = h.get_all_by_label("Change").next().expect("the install folder's Change button").rect().center().y;
+    let name = h
+        .get_all_by_label("Installed apps")
+        .map(|node| node.rect())
+        .filter(|rect| rect.top() < folder.top())
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the row's name is above its folder");
+    assert!(
+        folder.bottom() - middle <= middle - name.top(),
+        "the folder ends {} under the middle of the row and the name starts {} above it",
+        folder.bottom() - middle,
+        middle - name.top()
+    );
+}
+
+/// The frame in which Compact is chosen is Compact already: the Density control, drawn before the
+/// choice was known, is not shown at its Comfortable height for one more frame.
+#[test]
+fn the_frame_that_chooses_compact_is_drawn_compact() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    open_settings_category(&mut h, "Appearance");
+    let comfortable = h.get_by_label("Compact").rect().height();
+    h.get_by_label("Compact").click();
+    for _ in 0..4 {
+        h.step();
+        if h.state().as_ref().unwrap().settings.compact_density {
+            break;
+        }
+    }
+    assert!(h.state().as_ref().unwrap().settings.compact_density, "the click chose Compact");
+    let compact = h.get_by_label("Compact").rect().height();
+    assert!(compact < comfortable, "the control is shorter in the frame of the choice: {compact} against {comfortable}");
 }

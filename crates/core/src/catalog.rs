@@ -184,6 +184,11 @@ pub const COMMUNITY_URL: &str = "https://github.com/mirasins";
 pub const ISSUES_URL: &str = "https://github.com/mirasins/mirai-launcher/issues";
 /// The upstream project this fork is based on; the credit links here.
 pub const UPSTREAM_URL: &str = "https://github.com/storytold/craft-launcher";
+/// ArtCraft's Discord invite (web). Kept so the Host API and deep-link fallback from upstream still
+/// compile; the fork's community UI links [`COMMUNITY_URL`] instead.
+pub const DISCORD_URL: &str = "https://discord.gg/artcraft";
+/// ArtCraft's Discord invite as a deep link into the Discord app.
+pub const DISCORD_APP_URL: &str = "discord://-/invite/artcraft";
 
 /// ArtCraft Launcher itself, described like a Craft App so it can update itself with the same
 /// machinery (asset names `artcraft-launcher-<ver>-…`, bundle id `ai.storyteller.artcraft-launcher`,
