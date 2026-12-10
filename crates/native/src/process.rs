@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A `Command` that won't flash a console window on Windows, and clears AppImage-injected
@@ -190,30 +191,152 @@ pub fn spawn_detached(mut cmd: Command) -> Result<(), String> {
 /// handoff. A running application is reaped asynchronously, never killed at the
 /// deadline. Do not capture private application output or keep its pipes open.
 pub(crate) fn spawn_observed(cmd: Command) -> Result<(), String> {
-    spawn_observed_for(cmd, Duration::from_secs(1))
+    spawn_observed_for(cmd, STARTUP)
 }
 
-fn spawn_observed_for(mut cmd: Command, startup: Duration) -> Result<(), String> {
+fn spawn_observed_for(cmd: Command, startup: Duration) -> Result<(), String> {
+    match observe_startup(cmd, startup)? {
+        None => Ok(()),
+        Some(status) => Err(format!("The Developer Build exited during startup ({status}).")),
+    }
+}
+
+/// How long a launch watches a new process for an immediate exit.
+const STARTUP: Duration = Duration::from_secs(1);
+
+/// Starts `cmd` and watches it for `startup`. Returns the exit status when it failed in that
+/// time; `None` when it is still running (it is then reaped in the background, never killed) or
+/// exited cleanly, which can be a handoff to an instance that is already running.
+fn observe_startup(mut cmd: Command, startup: Duration) -> Result<Option<std::process::ExitStatus>, String> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("couldn't start it ({e})"))?;
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("The Developer Build exited during startup ({status}).")),
+            Ok(Some(status)) if status.success() => return Ok(None),
+            Ok(Some(status)) => return Ok(Some(status)),
             Ok(None) if started.elapsed() < startup => std::thread::sleep(Duration::from_millis(15)),
             Ok(None) => {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                return Err(format!("Couldn't observe Developer Build startup ({error})."));
+                return Err(format!("couldn't watch it start ({error})"));
             }
         }
+    }
+}
+
+pub(crate) enum LibraryProbe<'a> {
+    #[cfg(target_os = "linux")]
+    Local(&'a Path),
+    Host(&'a Path),
+}
+
+/// Watches an installed app or its platform launcher. Pass the native executable when known.
+/// An app that fails straight away is reported instead of vanishing: most often the system
+/// lacks a shared library it links, which the dynamic loader prints to the app's (discarded)
+/// error output, so the libraries are found again with `ldd` and named in the error.
+pub(crate) fn spawn_app(cmd: Command, exe: Option<LibraryProbe<'_>>) -> Result<(), String> {
+    match observe_startup(cmd, STARTUP)? {
+        None => Ok(()),
+        Some(status) => {
+            let missing = exe.map(missing_libraries).unwrap_or_default();
+            if missing.is_empty() {
+                Err(format!("it quit as soon as it started ({status})"))
+            } else {
+                Err(missing_libraries_message(&missing, cfg!(target_os = "freebsd")))
+            }
+        }
+    }
+}
+
+/// The shared libraries `exe` links that the system can't find, from `ldd`. Empty when there
+/// are none, or on systems without `ldd`.
+fn missing_libraries(probe: LibraryProbe<'_>) -> Vec<String> {
+    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        return Vec::new();
+    }
+    const LDD: &str = "/usr/bin/ldd";
+    let (mut cmd, exe) = match probe {
+        LibraryProbe::Host(path) if in_sandbox() => {
+            let mut cmd = command("flatpak-spawn");
+            cmd.args(["--host", LDD]);
+            (cmd, path)
+        }
+        #[cfg(target_os = "linux")]
+        LibraryProbe::Local(path) => (command(LDD), path),
+        LibraryProbe::Host(path) => (command(LDD), path),
+    };
+    cmd.arg(exe);
+    match run_command_bounded(cmd, "ldd", Duration::from_secs(5)) {
+        // ldd may exit nonzero when a library is missing; what it printed still says which.
+        Ok(output) => not_found_libraries(&format!("{}\n{}", output.stdout, output.stderr)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The libraries `ldd` output lists as `name => not found` (glibc and FreeBSD print the same).
+fn not_found_libraries(ldd_output: &str) -> Vec<String> {
+    let mut libraries: Vec<String> = Vec::new();
+    for line in ldd_output.lines() {
+        if let Some((library, target)) = line.trim().split_once(" => ")
+            && target.trim_start().starts_with("not found")
+            && !libraries.iter().any(|l| l == library)
+        {
+            libraries.push(library.to_string());
+        }
+    }
+    libraries
+}
+
+/// What to tell the user about `missing` libraries, with the `pkg` packages that provide them
+/// on FreeBSD. Other systems name their packages differently, so they get the libraries only.
+fn missing_libraries_message(missing: &[String], freebsd: bool) -> String {
+    let mut message = format!("it needs shared libraries that aren't installed: {}.", missing.join(", "));
+    let mut packages: Vec<&str> = Vec::new();
+    if freebsd {
+        for package in missing.iter().flat_map(|l| freebsd_packages(l)) {
+            if !packages.contains(package) {
+                packages.push(package);
+            }
+        }
+    }
+    if packages.is_empty() {
+        message.push_str(" Install them with your system's package manager.");
+    } else {
+        message.push_str(&format!(" Install them as root with: pkg install {}", packages.join(" ")));
+    }
+    message
+}
+
+/// The FreeBSD packages that provide `library` (a soname such as `libasound.so.2`): the
+/// runtime libraries the Craft Apps link, as the FreeBSD build installs them.
+fn freebsd_packages(library: &str) -> &'static [&'static str] {
+    match library.split(".so").next().unwrap_or(library) {
+        // ALSA on FreeBSD plays through OSS, which alsa-plugins provides; without it the app
+        // starts but has no sound.
+        "libasound" => &["alsa-lib", "alsa-plugins"],
+        "libvulkan" => &["vulkan-loader"],
+        "libxkbcommon" | "libxkbcommon-x11" => &["libxkbcommon"],
+        "libwayland-client" | "libwayland-cursor" | "libwayland-egl" => &["wayland"],
+        "libX11" | "libX11-xcb" => &["libX11"],
+        "libXcursor" => &["libXcursor"],
+        "libXrandr" => &["libXrandr"],
+        "libXi" => &["libXi"],
+        "libxcb" => &["libxcb"],
+        "libEGL" | "libGL" | "libGLESv2" => &["libglvnd"],
+        "libgbm" => &["mesa-libs"],
+        "libgtk-3" | "libgdk-3" => &["gtk3"],
+        "libwebkit2gtk-4.1" | "libjavascriptcoregtk-4.1" => &["webkit2-gtk_41"],
+        "libsoup-3.0" => &["libsoup3"],
+        "libfontconfig" => &["fontconfig"],
+        "libfreetype" => &["freetype2"],
+        _ => &[],
     }
 }
 
@@ -237,6 +360,34 @@ mod observed_startup_tests {
     fn observed_startup_reports_nonzero_exit() {
         let error = spawn_observed_for(exit_command(7), Duration::from_secs(5)).unwrap_err();
         assert!(error.contains("exited during startup") && error.contains('7'), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_app_that_quits_at_startup_is_reported() {
+        // Before, an installed app was started detached, so one the dynamic loader refused
+        // vanished and the launch counted as a success.
+        let error = launch_binary_with_env(Path::new("/bin/sh"), &["-c".into(), "exit 3".into()], &[]).unwrap_err();
+        assert!(error.contains('3'), "{error}");
+    }
+
+    #[test]
+    fn missing_libraries_are_read_from_both_ldd_formats() {
+        let glibc = "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibasound.so.2 => not found\n\tlibm.so.6 => /lib64/libm.so.6 (0x7f)\n";
+        let freebsd = "/usr/local/bin/deckcraft:\n\tlibasound.so.2 => not found (0)\n\tlibvulkan.so.1 => not found (0)\n\tlibc.so.7 => /lib/libc.so.7 (0x8000)\n";
+        let found = not_found_libraries(&format!("{glibc}{freebsd}"));
+        assert!(found.contains(&"libasound.so.2".to_string()) && found.contains(&"libvulkan.so.1".to_string()), "{found:?}");
+        assert!(!found.iter().any(|l| l.starts_with("libm") || l.starts_with("libc") || l.starts_with("linux-vdso")), "{found:?}");
+        assert_eq!(found.iter().filter(|l| *l == "libasound.so.2").count(), 1, "listed once: {found:?}");
+    }
+
+    #[test]
+    fn freebsd_message_names_the_packages_to_install() {
+        let missing = vec!["libasound.so.2".to_string()];
+        let freebsd = missing_libraries_message(&missing, true);
+        assert!(freebsd.contains("libasound.so.2") && freebsd.contains("pkg install") && freebsd.contains("alsa-lib"), "{freebsd}");
+        let other = missing_libraries_message(&missing, false);
+        assert!(other.contains("libasound.so.2") && !other.contains("pkg install"), "{other}");
     }
 
     #[test]
@@ -331,6 +482,133 @@ pub fn is_flatpak_available() -> bool {
     }
 }
 
+static DISCORD_HANDLER_DETECTED: AtomicBool = AtomicBool::new(false);
+static DETECTION_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Starts asynchronous detection of a registered Discord URL scheme handler in the background.
+pub fn ensure_discord_detection_started() {
+    if !DETECTION_STARTED.swap(true, Ordering::Relaxed) {
+        let _ = std::thread::Builder::new().name("discord-detect".into()).spawn(|| {
+            let detected = detect_discord_scheme_handler();
+            DISCORD_HANDLER_DETECTED.store(detected, Ordering::Relaxed);
+        });
+    }
+}
+
+/// Whether a registered Discord scheme handler has been detected on this machine.
+///
+/// Triggers background detection if not yet started, and returns immediately without
+/// blocking the calling thread.
+pub fn is_discord_installed() -> bool {
+    ensure_discord_detection_started();
+    DISCORD_HANDLER_DETECTED.load(Ordering::Relaxed)
+}
+
+/// The URL to use for Discord links: deep-links to the app if a handler is registered,
+/// else the web invite. Non-blocking (detection runs in the background).
+pub fn discord_url() -> &'static str {
+    if is_discord_installed() { artcraft_launcher_core::catalog::DISCORD_APP_URL } else { artcraft_launcher_core::catalog::DISCORD_URL }
+}
+
+#[cfg(windows)]
+fn detect_discord_scheme_handler() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+    for hive in [HKEY_CURRENT_USER, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE] {
+        let subkey = if hive == HKEY_CLASSES_ROOT { r"discord\shell\open\command" } else { r"Software\Classes\discord\shell\open\command" };
+        if let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(subkey, KEY_READ)
+            && let Ok(val) = key.get_value::<String, _>("")
+            && !val.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn detect_discord_scheme_handler() -> bool {
+    macos_discord_candidates(dirs::home_dir().as_deref()).iter().any(|app_dir| {
+        let plist_path = app_dir.join("Contents/Info.plist");
+        if let Ok(content) = std::fs::read_to_string(&plist_path) { content.contains("<string>discord</string>") } else { false }
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_discord_candidates(home: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let apps = ["Discord.app", "Discord Canary.app", "Discord PTB.app", "Discord Development.app"];
+    let mut dirs = vec![std::path::PathBuf::from("/Applications")];
+    if let Some(home) = home {
+        dirs.push(home.join("Applications"));
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        for app in apps {
+            out.push(dir.join(app));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn detect_discord_scheme_handler() -> bool {
+    // 1. Query xdg-mime for the registered scheme handler (on host or in flatpak sandbox).
+    let mime_query = if in_sandbox() {
+        capture("flatpak-spawn", &["--host", "xdg-mime", "query", "default", "x-scheme-handler/discord"], Duration::from_millis(800))
+    } else {
+        capture("xdg-mime", &["query", "default", "x-scheme-handler/discord"], Duration::from_millis(800))
+    };
+    if let Some(out) = mime_query {
+        let trimmed = out.trim();
+        if !trimmed.is_empty() && trimmed.ends_with(".desktop") {
+            return true;
+        }
+    }
+
+    // 2. Fall back to inspecting installed desktop files to ensure MimeType includes
+    // x-scheme-handler/discord (preventing silent failures as in Arch FS#76847).
+    for path in linux_discord_candidates(dirs::home_dir().as_deref()) {
+        if path.extension().is_some_and(|ext| ext == "desktop")
+            && let Ok(content) = std::fs::read_to_string(&path)
+            && content.lines().any(|line| {
+                let line = line.trim();
+                line.starts_with("MimeType=") && line.contains("x-scheme-handler/discord")
+            })
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_discord_candidates(home: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut files = vec![
+        std::path::PathBuf::from("/usr/share/applications/discord.desktop"),
+        std::path::PathBuf::from("/usr/share/applications/discord-canary.desktop"),
+        std::path::PathBuf::from("/usr/share/applications/discord-ptb.desktop"),
+        std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications/com.discordapp.Discord.desktop"),
+        std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications/com.discordapp.DiscordCanary.desktop"),
+        std::path::PathBuf::from("/var/lib/snapd/desktop/applications/discord_discord.desktop"),
+        std::path::PathBuf::from("/snap/bin/discord"),
+    ];
+    if let Some(home) = home {
+        files.push(home.join(".local/share/applications/discord.desktop"));
+        files.push(home.join(".local/share/applications/discord-canary.desktop"));
+        files.push(home.join(".local/share/applications/discord-ptb.desktop"));
+        files.push(home.join(".local/share/flatpak/exports/share/applications/com.discordapp.Discord.desktop"));
+        files.push(home.join(".local/share/flatpak/exports/share/applications/com.discordapp.DiscordCanary.desktop"));
+    }
+    files
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn detect_discord_scheme_handler() -> bool {
+    false
+}
+
 /// Finds a program on `PATH`. The path returned is absolute: a relative `PATH` entry (`.`, `bin`)
 /// is taken from the working folder, as the shell does, so the result still names the same file
 /// after it is stored and used from elsewhere (launch accepts only absolute locations).
@@ -357,7 +635,7 @@ pub fn launch_binary(exe: &Path, args: &[String]) -> Result<(), String> {
 /// sandbox `flatpak-spawn` does not pass the launcher's environment on, so each one becomes an
 /// `--env=` argument instead.
 pub fn launch_binary_with_env(exe: &Path, args: &[String], env: &[(&str, &std::ffi::OsStr)]) -> Result<(), String> {
-    spawn_detached(binary_command(exe, args, env))
+    spawn_app(binary_command(exe, args, env), Some(LibraryProbe::Host(exe)))
 }
 
 fn binary_command(exe: &Path, args: &[String], env: &[(&str, &std::ffi::OsStr)]) -> Command {
@@ -401,7 +679,7 @@ pub fn open_app(bundle: &Path, args: &[String]) -> Result<(), String> {
     if !args.is_empty() {
         cmd.arg("--args").args(args);
     }
-    spawn_detached(cmd)
+    spawn_app(cmd, None)
 }
 
 /// The system's default opener for `target`: `explorer` on Windows, `open` on macOS, and
@@ -420,6 +698,57 @@ fn opener(target: &std::ffi::OsStr) -> Result<Command, String> {
     };
     cmd.arg(target);
     Ok(cmd)
+}
+
+pub fn open_url_with_fallback(primary_url: &str, fallback_url: &str) {
+    let primary = primary_url.to_string();
+    let fallback = fallback_url.to_string();
+    std::thread::spawn(move || {
+        if !open_and_wait_success(&primary, Duration::from_millis(1500)) {
+            log::warn!("couldn't open {primary}; falling back to {fallback}");
+            let _ = open(std::ffi::OsStr::new(&fallback));
+        }
+    });
+}
+
+/// Starts the default system opener for `target` and returns `true` unless it fails to start
+/// or exits in error within `timeout`. An opener still running after `timeout` counts as
+/// success and is reaped in the background.
+///
+/// `explorer` exits with an error status even when it opens the target, so on Windows only a
+/// failure to start counts; the registry check in `detect_discord_scheme_handler` covers the rest.
+fn open_and_wait_success(target: &str, timeout: Duration) -> bool {
+    let mut cmd = match opener(std::ffi::OsStr::new(target)) {
+        Ok(cmd) => cmd,
+        Err(error) => {
+            log::warn!("couldn't resolve the system opener for {target}: {error}");
+            return false;
+        }
+    };
+    if cfg!(windows) {
+        return spawn_detached(cmd).is_ok();
+    }
+    let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("couldn't start the opener for {target}: {e}");
+            return false;
+        }
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return true;
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Shows `path` selected in the file manager.
@@ -1123,5 +1452,36 @@ mod update_cancel_tests {
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(output.stdout, b"output");
         assert_eq!(output.stderr, b"error");
+    }
+}
+
+#[cfg(test)]
+mod discord_tests {
+    use super::*;
+
+    #[test]
+    fn linux_candidates_include_flatpak_and_system_paths() {
+        let fake_home = Path::new("/home/testuser");
+        let candidates = linux_discord_candidates(Some(fake_home));
+        assert!(candidates.iter().any(|p| p.ends_with("com.discordapp.Discord.desktop")));
+        assert!(candidates.iter().any(|p| p == Path::new("/home/testuser/.local/share/applications/discord.desktop")));
+        assert!(candidates.iter().any(|p| p == Path::new("/usr/share/applications/discord.desktop")));
+        assert!(candidates.iter().any(|p| p == Path::new("/snap/bin/discord")));
+    }
+
+    #[test]
+    fn macos_candidates_include_standard_apps() {
+        let fake_home = Path::new("/Users/testuser");
+        let candidates = macos_discord_candidates(Some(fake_home));
+        assert!(candidates.iter().any(|p| p == Path::new("/Applications/Discord.app")));
+        assert!(candidates.iter().any(|p| p == Path::new("/Users/testuser/Applications/Discord.app")));
+        assert!(candidates.iter().any(|p| p == Path::new("/Applications/Discord Canary.app")));
+    }
+
+    #[test]
+    fn discord_url_gives_app_or_web_url() {
+        use artcraft_launcher_core::catalog::{DISCORD_APP_URL, DISCORD_URL};
+        let url = discord_url();
+        assert!(url == DISCORD_URL || url == DISCORD_APP_URL);
     }
 }

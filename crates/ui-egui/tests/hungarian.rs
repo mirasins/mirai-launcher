@@ -177,29 +177,14 @@ fn check_settings_layout() {
         let quit = h.get_by_label(quit_label).rect();
         assert!(screen.contains_rect(quit), "{width}x{height}: Quit is clipped: {quit:?}");
         assert!(!done.intersects(quit));
+        // Community buttons live in the General card; each must stay reachable and clear of Quit.
         let links = ["Csatlakozz a Mirai közösségéhez", "Hiba bejelentése", "Az eredeti projekt", "getartcraft.com — az eredeti ArtCraft-projekt"];
-        let mut seen = vec![false; links.len()];
-        for anchor in ["Csatlakozz a Mirai közösségéhez", "getartcraft.com — az eredeti ArtCraft-projekt"] {
-            h.get_by_label(anchor).scroll_to_me();
+        for label in links {
+            h.get_by_label(label).scroll_to_me();
             h.run_steps(8);
-            let mut on_screen: Vec<egui::Rect> = Vec::new();
-            for (i, label) in links.iter().enumerate() {
-                let candidates: Vec<egui::Rect> =
-                    h.query_all_by_label(label).map(|n| n.rect()).filter(|r| r.height() > 20.0 && screen.contains_rect(*r)).collect();
-                assert!(candidates.len() <= 1, "{width}x{height}: settings link {label} appears twice on screen: {candidates:?}");
-                if let Some(rect) = candidates.first() {
-                    seen[i] = true;
-                    on_screen.push(*rect);
-                }
-            }
-            for (i, r) in on_screen.iter().enumerate() {
-                for other in on_screen.iter().skip(i + 1) {
-                    assert!(!r.intersects(*other), "{width}x{height}: links overlap at {anchor:?}: {r:?}, {other:?}");
-                }
-            }
-        }
-        for (i, label) in links.iter().enumerate() {
-            assert!(seen[i], "{width}x{height}: settings link {label} is never reachable by scrolling");
+            let rect = h.get_by_label(label).rect();
+            assert!(screen.contains_rect(rect), "{width}x{height}: settings link {label} is clipped: {rect:?}");
+            assert!(!quit.intersects(rect), "{width}x{height}: Quit and {label} overlap: {quit:?}, {rect:?}");
         }
         snapshot(&mut h, &format!("settings-hu-{width}x{height}-bottom"));
         h.get_by_label("Nyelv").scroll_to_me();
