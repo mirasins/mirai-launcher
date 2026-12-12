@@ -161,7 +161,9 @@ Download the build for your computer from the [latest release](https://github.co
 
 | File | What it is |
 |---|---|
-| `artcraft-launcher-<ver>-macos-universal.dmg` | Universal app for Apple silicon and Intel Macs, signed and notarized. Drag ArtCraft Launcher to Applications |
+| `artcraft-launcher-<ver>-macos-aarch64.dmg` | Apple silicon Macs. Drag the launcher to Applications |
+| `artcraft-launcher-<ver>-macos-x86_64.dmg` | Intel Macs. Drag the launcher to Applications |
+| `artcraft-launcher-<ver>-macos-universal.dmg` | Both architectures during the transition |
 
 **Linux** (x86_64 and aarch64; glibc 2.35 or newer, e.g. Ubuntu 22.04+, Debian 12+, Fedora 36+)
 
@@ -281,7 +283,7 @@ links in the table below lead to the original project's repositories and site. I
 [Mirai Words](https://github.com/mirasins/mirai-words-wordcraft-fork),
 [Mirai Presentations](https://github.com/mirasins/mirai-presentations-deckcraft-fork) and
 [Mirai Calc](https://github.com/mirasins/mirai-calc-gridcraft-fork) take the places of PdfCraft,
-WordCraft, DeckCraft and GridCraft.
+WordCraft, DeckCraft and GridCraft. App and download availability varies by project.
 
 |                                                                                                                                                                                            | App                 | What it's for                                         | Code                                                  | Learn more                                                 |
 |:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------:|:--------------------|:------------------------------------------------------|:------------------------------------------------------|:-----------------------------------------------------------|

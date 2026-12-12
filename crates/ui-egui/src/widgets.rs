@@ -373,6 +373,10 @@ fn window_button(ui: &mut Ui, button: WindowButton, height: f32, sense: Sense) -
             p.line_segment([c + vec2(-s, s), c + vec2(s, -s)], stroke);
         }
     }
+    // Inside the button: the window's edge leaves no room outside it.
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect.shrink(3.0), &t);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     resp.on_hover_text(label)
 }
@@ -465,6 +469,7 @@ pub fn hud_link(ui: &mut Ui, text: &str, url: &str) -> Response {
     let galley = hud_galley(ui, &format!("{text} ↗"), t.muted);
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
     paint_left(ui, rect, galley, if resp.hovered() { t.ink_strong } else { t.muted });
+    paint_focus(ui, &resp, &t);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, text));
     let resp = resp.on_hover_text(url).on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
@@ -997,6 +1002,7 @@ pub fn glyph_button(ui: &mut Ui, glyph: Glyph, tip: &str) -> Response {
     }
     let c = if hovered { t.invert_fg } else { t.muted };
     paint_glyph(p, rect, glyph, c);
+    paint_focus(ui, &resp, &t);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1023,6 +1029,7 @@ pub fn pin_button(ui: &mut Ui, pinned: bool, tip: &str) -> Response {
     };
     let glyph = if pinned { Glyph::PinFilled } else { Glyph::Pin };
     paint_glyph(p, rect, glyph, c);
+    paint_focus(ui, &resp, &t);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1253,6 +1260,7 @@ fn icon_link(ui: &mut Ui, size: f32, link: &IconLink<'_>) {
     let (rect, resp) = ui.allocate_exact_size(vec2(size + 2.0 * pad, size + 2.0 * pad), Sense::click());
     let color = if resp.hovered() { t.ink_strong } else { t.faint };
     egui::Image::new(icon).tint(color).paint_at(ui, rect.shrink(pad));
+    paint_focus(ui, &resp, &t);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &link.label));
     let resp = resp.on_hover_text(&link.tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
