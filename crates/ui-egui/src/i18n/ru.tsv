@@ -162,10 +162,10 @@
 	Cancel update	Отменить обновление
 	Stop waiting; the update can be started again later	Не ждать; обновление можно будет запустить позже
 	Download again	Скачать заново
-	Install cancelled	Установка отменена
-	Install cancelled. The download is kept for the next try.	Установка отменена. Скачанный файл сохранён для следующей попытки.
-	Update cancelled	Обновление отменено
-	Uninstall cancelled	Удаление отменено
+	Install canceled	Установка отменена
+	Install canceled. The download is kept for the next try.	Установка отменена. Скачанный файл сохранён для следующей попытки.
+	Update canceled	Обновление отменено
+	Uninstall canceled	Удаление отменено
 	Retry install	Повторить установку
 	Retry update	Повторить обновление
 	Retry update to {version}	Повторить обновление до {version}
@@ -231,7 +231,7 @@ month	Dec	дек.
 	Report an issue	Сообщить о проблеме
 	Mirai Launcher is an independent fork of {upstream} by Storytold and is not affiliated with ArtCraft.	Mirai Launcher — это независимый форк {upstream} от Storytold, не связанный с ArtCraft.
 	Couldn't open {name}: {e}	Не удалось открыть {name}: {e}
-	Download cancelled	Скачивание отменено
+	Download canceled	Скачивание отменено
 	Available to install	Доступно для установки
 	Available	Доступно
 	Installed · up to date	Установлено · актуально
@@ -622,7 +622,7 @@ stencilcraft	Vinyl, stencil and laser cut studio	Студия винила, тр
 	Discover	Обзор
 	View	Вид
 	All fonts	Все шрифты
-	Favourites	Избранное
+	Favorites	Избранное
 	Filters	Фильтры
 	Search fonts	Поиск шрифтов
 	Preview	Образец
@@ -633,6 +633,8 @@ stencilcraft	Vinyl, stencil and laser cut studio	Студия винила, тр
 	Publisher	Издатель
 	Actions	Действия
 	Search apps, fonts, extensions	Поиск приложений, шрифтов и расширений
+	Loading…	Загрузка…
+	Results: {count}	Результаты: {count}
 	About this app	О приложении
 	Installation	Установка
 	Top rated	С высоким рейтингом
@@ -656,7 +658,6 @@ stencilcraft	Vinyl, stencil and laser cut studio	Студия винила, тр
 	{count} downloads · {size}	Загрузок: {count} · {size}
 	All categories	Все категории
 	Close matches for “{query}”	Похожие результаты для «{query}»
-	↑ ↓ Move   Enter Open   Esc Close	↑ ↓ Выбор   Enter Открыть   Esc Закрыть
 	Works with	Works with
 	Mode	Mode
 	Themes and presets	Themes and presets
@@ -668,6 +669,14 @@ stencilcraft	Vinyl, stencil and laser cut studio	Студия винила, тр
 	Featured	Featured
 	Follow the system or choose a mode.	Follow the system or choose a mode.
 	Launcher color palette.	Launcher color palette.
+	Logo	Logo
+	The ArtCraft logo in the header.	The ArtCraft logo in the header.
+	Wordmark	Wordmark
+	Wordmark with accent tile	Wordmark with accent tile
+	Accent wordmark	Accent wordmark
+	App icon	App icon
+	Accent app icon	Accent app icon
+	App icon on accent	App icon on accent
 	Comfortable gives controls more room.	Comfortable gives controls more room.
 	Scales interface text.	Scales interface text.
 	Sets the app icon size on catalog cards.	Sets the app icon size on catalog cards.

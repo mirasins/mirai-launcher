@@ -167,7 +167,9 @@ pub(crate) fn for_app(app: &CraftApp, platform: Platform) -> Result<Adapter, Str
         .ok_or_else(|| "No separate nightly profile is known for this app and platform.".to_string())?;
     if !matches!(
         platform,
-        Platform { os: Os::Windows, arch: Arch::X64 } | Platform { os: Os::Linux, arch: Arch::X64 } | Platform { os: Os::MacOs, arch: Arch::Arm64 }
+        Platform { os: Os::Windows, arch: Arch::X64 }
+            | Platform { os: Os::Linux, arch: Arch::X64 }
+            | Platform { os: Os::MacOs, arch: Arch::Arm64 | Arch::X64 }
     ) {
         return Err("No separate nightly profile is known for this app and platform.".into());
     }
@@ -317,7 +319,7 @@ impl Adapter {
         }
     }
 
-    fn arch_str(self) -> &'static str {
+    pub(crate) fn arch_str(self) -> &'static str {
         match self.platform.arch {
             Arch::X64 => "x86_64",
             Arch::Arm64 => "aarch64",
@@ -337,6 +339,7 @@ impl Adapter {
         match self.platform.os {
             Os::Windows => "windows-x86_64-nightly.zip",
             Os::Linux => "linux-x86_64-nightly.tar.gz",
+            Os::MacOs if self.platform.arch == Arch::X64 => "macos-x86_64-nightly.zip",
             _ => "macos-aarch64-nightly.zip",
         }
     }
@@ -682,6 +685,14 @@ mod tests {
                 "portable_zip",
                 "macos-aarch64-nightly.zip",
                 Adapter::PhotoCraftMacV1,
+            ),
+            (
+                Platform { os: Os::MacOs, arch: Arch::X64 },
+                "macos",
+                "x86_64",
+                "portable_zip",
+                "macos-x86_64-nightly.zip",
+                Adapter { platform: Platform { os: Os::MacOs, arch: Arch::X64 }, ..Adapter::PhotoCraftMacV1 },
             ),
         ] {
             artifact.target = Target { os: os.into(), arch: arch.into(), format: format.into() };
