@@ -10107,7 +10107,7 @@ fn choosing_another_theme_with_unsaved_changes_asks_first() {
     // Save as new: the changes go to a theme of the person's own, then the theme chosen shows.
     flip_switch(&mut h, "Compact cards");
     click_button(&mut h, "Mirai · Theme");
-    h.get_by_role_and_label(Role::Button, "Save as new · Classic").click();
+    h.get_by_role_and_label(Role::Button, "Save as new · Legacy").click();
     h.run_steps(8);
     assert!(!asking(&h) && !unsaved(&h));
     assert_eq!(source(&h), ThemeSource::ArtCraft, "the theme chosen is shown after the save");
