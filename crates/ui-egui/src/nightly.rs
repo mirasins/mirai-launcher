@@ -4064,7 +4064,7 @@ mod polish_tests {
         harness.run_steps(4);
         harness.get_by_label("PhotoCraft");
         harness.get_by_label("Install");
-        assert!(harness.query_by_label("GridCraft").is_none(), "indeterminate uncatalogued app must be omitted");
+        assert!(harness.query_by_label("CADCraft").is_none(), "indeterminate uncatalogued app must be omitted");
         for name in not_listed_names {
             assert!(harness.query_by_label(name).is_none(), "NotListed app {name} must be omitted");
         }
@@ -4079,8 +4079,8 @@ mod polish_tests {
 
         // A failed partial sweep can also arrive through status alone.
         let state = &mut harness.state_mut().as_mut().unwrap().nightly;
-        state.entries.iter_mut().find(|e| e.app.id == "gridcraft").unwrap().latest = None;
-        state.statuses.get_mut("gridcraft").unwrap().message = Some("The signed Developer Builds catalog is unavailable.".into());
+        state.entries.iter_mut().find(|e| e.app.id == "cadcraft").unwrap().latest = None;
+        state.statuses.get_mut("cadcraft").unwrap().message = Some("The signed Developer Builds catalog is unavailable.".into());
         harness.run_steps(4);
         harness.get_by_label("Couldn’t load developer builds. Check your connection and try again.");
     }

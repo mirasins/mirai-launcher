@@ -65,7 +65,7 @@ impl ThemeLayout {
         card_gap_pct: 100,
         card_colour_hover: false,
         card_minimal: false,
-        logo: LogoStyle::AccentA,
+        logo: LogoStyle::Wordmark,
         spacing_pct: 100,
     };
     /// Joined, square (1:1) Classic cards: the grid the launcher had before the design system.
