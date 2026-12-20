@@ -5936,7 +5936,6 @@ fn manual_download_menu_omits_unknown_download_sizes_instead_of_one_kilobyte() {
         artcraft_launcher_ui_egui::TitleBar::Native,
         Rc::default(),
         Some(Platform { os: Os::Linux, arch: Arch::X64 }),
-        None,
     );
     h.run_steps(4);
     h.get_by_label("More actions for VectorCraft").scroll_to_me();
