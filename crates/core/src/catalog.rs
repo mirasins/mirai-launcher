@@ -242,8 +242,16 @@ mod tests {
     }
 
     #[test]
-    fn every_official_app_has_a_distinct_nightly_icon() {
+    fn every_separate_nightly_app_has_a_distinct_nightly_icon() {
         for app in SUITE.iter().filter(|app| app.kind == AppKind::Official) {
+            // Mirai forks retain their own stable-only channel and local brand assets.
+            // Every upstream official app must still have a distinct nightly icon.
+            if app.channel == Some("mirai") {
+                assert!(!app.has_separate_nightly_channel(), "{} is a stable-only Mirai fork", app.id);
+                assert!(nightly_icon_png(app.id).is_none(), "{} must not inherit an upstream nightly icon", app.id);
+                continue;
+            }
+            assert!(app.has_separate_nightly_channel(), "{} must have a separate nightly channel", app.id);
             let nightly = nightly_icon_png(app.id).unwrap_or_else(|| panic!("no nightly icon for {}", app.id));
             assert!(nightly.starts_with(b"\x89PNG\r\n\x1a\n"), "{} nightly icon isn't a PNG", app.id);
             let stable = app_icon_png(app.id).unwrap_or_else(|| panic!("no stable icon for {}", app.id));
