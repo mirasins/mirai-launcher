@@ -330,7 +330,10 @@ fn the_live_previews_parts_hold_in_a_narrow_window_at_the_largest_text_size(lang
 /// download size and the date are whole, inside the card and above its row of actions.
 fn classic_cards_show_every_part_at_the_largest_text_size() {
     use artcraft_launcher_ui_egui::{card_style::CardLook, i18n::t, settings::IconSize};
-    let (mut h, _) = harness_language(ViewMode::Grid, egui::Theme::Dark, true, "de", Vec::new());
+    // Mirai Reader has no macOS release. Give another uninstalled official app a fixture release
+    // so the same minimum of four installable cards is exercised on the simulated Mac platform.
+    let extra = vec![Event::Latest { app: "figcraft".into(), latest: LatestRelease::Found(release("figcraft", "0.3.0", NOW - 86_400)), from: Origin::ArtCraftApi }];
+    let (mut h, _) = harness_language(ViewMode::Grid, egui::Theme::Dark, true, "de", extra);
     h.run_steps(4);
     h.get_by_label(t("Settings")).click();
     h.run_steps(3);
