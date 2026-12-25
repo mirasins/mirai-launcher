@@ -2183,7 +2183,7 @@ impl LauncherUi {
         };
         let (fraction, caption, color) = match phase {
             JobPhase::Downloading { done, total } => {
-                let f = (total > 0).then(|| done as f32 / total as f32);
+                let f = if total > 0 { Some(done as f32 / total as f32) } else { None };
                 let pct = f.map(|f| format!(" · {:.0}%", f * 100.0)).unwrap_or_default();
                 let caption = if bar_w < 150.0 {
                     match f {
@@ -2198,7 +2198,7 @@ impl LauncherUi {
                 (f, caption, rgb(entry.app.color))
             }
             JobPhase::Reconnecting { done, total } => {
-                let f = (total > 0).then(|| done as f32 / total as f32);
+                let f = if total > 0 { Some(done as f32 / total as f32) } else { None };
                 (f, if short { tl!("Reconnecting…").into() } else { format!("{} {}", tl!("Reconnecting…"), amount(done, total)) }, t.warn)
             }
             JobPhase::Verifying => (None, tl!("Verifying checksum…").into(), rgb(entry.app.color)),
