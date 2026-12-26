@@ -631,7 +631,7 @@ mod tests {
         // Upstream rows for Mirai apps and unapproved community apps cannot become active.
         let document: Document = toml::from_str(std::str::from_utf8(WEBSITE).unwrap()).unwrap();
         for value in document.apps {
-            let record: Record = value.try_into().unwrap();
+            let record = value.into_record().unwrap();
             let bundled = SUITE.iter().find(|app| app.id == record.id);
             if bundled.is_some_and(|app| app.channel == Some("mirai")) || (record.kind == "community" && bundled.is_none()) {
                 assert!(!catalog.records.iter().any(|accepted| accepted.id == record.id), "{}", record.id);
