@@ -553,7 +553,10 @@ fn latest_release_label(tag: &str) -> String {
 
 /// The newest stable release in `releases`, without cloning the release body and assets.
 fn latest_stable<'a>(releases: &'a [Release], channel: Option<&str>) -> Option<&'a Release> {
-    releases.iter().filter(|r| !r.prerelease && r.version.as_ref().is_some_and(|v| version::is_stable_in(v, channel))).max_by(|a, b| a.version.cmp(&b.version))
+    releases
+        .iter()
+        .filter(|r| !r.prerelease && r.version.as_ref().is_some_and(|v| version::is_stable_in(v, channel)))
+        .max_by(|a, b| a.version.cmp(&b.version))
 }
 
 /// The newest stable release in `releases`, when `track` keeps an exact version and that release is
